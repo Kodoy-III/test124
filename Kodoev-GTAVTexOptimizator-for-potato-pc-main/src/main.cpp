@@ -81,8 +81,12 @@ void print_usage() {
         "  GTA5Optimizer.exe ydr-optimize <input.ydr> <output.ydr> [threshold=128]\n"
         "  GTA5Optimizer.exe ydr-process <input.ydr> <output.ydr> [threshold=128] [--textures] [--replace-high-with-medium]\n"
         "    Replace High geometry with Medium; existing Medium/Low/VeryLow LODs and distances are retained.\n"
-        "  GTA5Optimizer.exe unified-optimize <input-dir> <output-dir> [threshold=128] [--ytd] [--ydr-textures] [--replace-high-with-medium]\n"
+        "  GTA5Optimizer.exe unified-optimize <input-dir> <output-dir> [threshold=128] [--ytd] [--ydr-textures] [--replace-high-with-medium] [--clean-hi] [--skip-hi-ytd]\n"
         "    Recursively process standalone YTD/YDR files and YTD/YDR resources inside RPF archives.\n"
+        "    --clean-hi removes +hi.ytd, +hidr.ytd and +hifr.ytd resources from RPFs; standalone matches are omitted from output.\n"
+        "    --skip-hi-ytd protects those HI YTD files from texture optimization without deleting them.\n"
+        "  GTA5Optimizer.exe unified-optimize-files <output-dir> [threshold=128] [options] <input.rpf|input.ytd|input.ydr>...\n"
+        "    Process individually selected files with the same independent All-in-One operations.\n"
         "\nRPF commands:\n"
         "  GTA5Optimizer.exe rpf-replace-ytd <input.rpf> <entry-path> <replacement.ytd> <output.rpf>\n"
         "  GTA5Optimizer.exe batch-optimize <input-dir> <output-dir-or-empty> [threshold=128]\n"
@@ -1136,6 +1140,8 @@ struct BatchStats {
     std::uint64_t ydr_changed = 0;
     std::uint64_t ydr_failed = 0;
     std::uint64_t ydr_lods_replaced = 0;
+    std::uint64_t hi_ytd_removed = 0;
+    std::uint64_t hi_ytd_skipped = 0;
     std::uint64_t textures_failed = 0;
     std::uint64_t textures_resized = 0;
     std::uint64_t normal_maps_resized = 0;
@@ -1169,6 +1175,29 @@ struct YdrPatch {
     Drawable expected_drawable;
 };
 
+// Shared by All-in-One and the standalone HI Cleaner.
+struct HiResource {
+    std::string entry_path;
+    std::uint64_t resource_size = 0;
+};
+
+struct OpenedHiChild {
+    Rpf archive;
+    bool used_open_fallback = false;
+};
+
+OpenedHiChild open_nested_archive_for_hi(const Rpf& parent, int entry_index);
+void collect_plus_hi_ytd_recursive(
+    const Rpf& archive, const std::string& prefix,
+    std::vector<HiResource>& matches, unsigned depth);
+bool is_plus_hi_ytd_name(const std::string& name);
+RpfBuilder build_hi_clean_builder(
+    const Rpf& archive, const std::string& prefix,
+    const std::set<std::string>& normalized_matches,
+    const std::set<std::string>& rewrite_nested_paths,
+    RpfEncryption output_encryption, bool opened_with_open_fallback,
+    unsigned depth);
+
 void collect_ytd_paths_recursive(
     const Rpf& archive,
     const std::string& prefix,
@@ -1185,8 +1214,8 @@ void collect_ytd_paths_recursive(
         if (entry.is_directory()) continue;
 
         if (entry.is_archive()) {
-            Rpf nested = archive.open_child(static_cast<int>(i));
-            collect_ytd_paths_recursive(nested, prefix + entry.path + "/", ytd_paths, depth + 1);
+            OpenedHiChild nested = open_nested_archive_for_hi(archive, static_cast<int>(i));
+            collect_ytd_paths_recursive(nested.archive, prefix + entry.path + "/", ytd_paths, depth + 1);
             continue;
         }
 
@@ -1212,8 +1241,8 @@ void collect_ydr_paths_recursive(
         if (entry.is_directory()) continue;
 
         if (entry.is_archive()) {
-            Rpf nested = archive.open_child(static_cast<int>(i));
-            collect_ydr_paths_recursive(nested, prefix + entry.path + "/", ydr_paths, depth + 1);
+            OpenedHiChild nested = open_nested_archive_for_hi(archive, static_cast<int>(i));
+            collect_ydr_paths_recursive(nested.archive, prefix + entry.path + "/", ydr_paths, depth + 1);
             continue;
         }
 
@@ -1354,7 +1383,9 @@ bool optimize_one_archive(
     BatchStats& batch,
     bool optimize_ytd_textures = true,
     bool optimize_ydr_textures = false,
-    bool replace_high_with_medium = false)
+    bool replace_high_with_medium = false,
+    bool clean_hi_ytd = false,
+    bool skip_hi_ytd = false)
 {
     std::printf("\n============================================================\n");
     std::printf("[RPF] %s\n", input_archive_path.string().c_str());
@@ -1375,8 +1406,11 @@ bool optimize_one_archive(
     std::sort(ytd_paths.begin(), ytd_paths.end());
     std::sort(ydr_paths.begin(), ydr_paths.end());
 
-    if (ytd_paths.empty() && ydr_paths.empty()) {
-        std::printf("[SKIP] No matching YTD/YDR resources found for the selected operations.\n");
+    std::vector<HiResource> hi_matches;
+    if (clean_hi_ytd) collect_plus_hi_ytd_recursive(source, "", hi_matches, 0);
+
+    if (ytd_paths.empty() && ydr_paths.empty() && hi_matches.empty()) {
+        std::printf("[SKIP] No matching YTD/YDR/HI resources found for the selected operations.\n");
         ++batch.archives_no_matching_resources;
         return false;
     }
@@ -1392,6 +1426,12 @@ bool optimize_one_archive(
 
     for (const std::string& ytd_path : ytd_paths) {
         ++batch.ytd_found;
+        if ((skip_hi_ytd || clean_hi_ytd) &&
+            is_plus_hi_ytd_name(fs::path(ytd_path).filename().string())) {
+            ++batch.hi_ytd_skipped;
+            std::printf("[KEEP] %s (+hi YTD protected from texture optimization).\n", ytd_path.c_str());
+            continue;
+        }
         try {
             const Rpf::Location location = source.resolve(ytd_path);
             if (!location.archive || location.entry < 0) {
@@ -1492,7 +1532,15 @@ bool optimize_one_archive(
         }
     }
 
-    if (ytd_patches.empty() && ydr_patches.empty()) {
+    std::set<std::string> normalized_hi_matches;
+    for (const HiResource& item : hi_matches) {
+        normalized_hi_matches.insert(lowercase_ascii(item.entry_path));
+    }
+    std::set<std::string> nested_patch_paths;
+    for (const YtdPatch& patch : ytd_patches) nested_patch_paths.insert(lowercase_ascii(patch.entry_path));
+    for (const YdrPatch& patch : ydr_patches) nested_patch_paths.insert(lowercase_ascii(patch.entry_path));
+
+    if (ytd_patches.empty() && ydr_patches.empty() && hi_matches.empty()) {
         std::printf("[SKIP] No selected resources in this archive required changes.\n");
         ++batch.archives_no_changes;
         return false;
@@ -1500,7 +1548,10 @@ bool optimize_one_archive(
 
     std::printf("[RPF] Rebuilding nested archives recursively; their output encryption follows the parent archive (%s).\n",
         rpf_encryption_name(source.encryption()));
-    RpfBuilder builder = RpfBuilder::from_archive(source, RpfBuilder::Nested::Rewrite);
+    RpfBuilder builder = clean_hi_ytd
+        ? build_hi_clean_builder(source, "", normalized_hi_matches, nested_patch_paths,
+            source.encryption(), false, 0)
+        : RpfBuilder::from_archive(source, RpfBuilder::Nested::Rewrite);
     for (YtdPatch& patch : ytd_patches) {
         std::string remaining = patch.entry_path;
         RpfBuilder* target = resolve_nested_builder(builder, remaining);
@@ -1575,6 +1626,15 @@ bool optimize_one_archive(
             verify_ydr_roundtrip(patch.expected_drawable, drawable);
         }
 
+        if (clean_hi_ytd) {
+            std::vector<HiResource> remaining_hi;
+            collect_plus_hi_ytd_recursive(verify, "", remaining_hi, 0);
+            if (!remaining_hi.empty()) {
+                throw Error("HI Cleaner verification failed: output still contains " +
+                    std::to_string(remaining_hi.size()) + " matching HI YTD resource(s)");
+            }
+        }
+
         fs::rename(temporary_path, output_archive_path);
     }
     catch (...) {
@@ -1595,9 +1655,14 @@ bool optimize_one_archive(
     batch.ytd_changed += ytd_patches.size();
     batch.ydr_changed += archive_ydr_changed;
     batch.ydr_lods_replaced += archive_lods_replaced;
+    if (clean_hi_ytd) batch.hi_ytd_removed += hi_matches.size();
     ++batch.archives_written;
 
     std::printf("[DONE] Rebuilt and verified: %s\n", output_archive_path.string().c_str());
+    if (clean_hi_ytd) {
+        std::printf("[HI CLEANER] Removed %zu +hi YTD resource(s) in the same archive rebuild.\n",
+            hi_matches.size());
+    }
     std::printf("[RPF] %llu -> %llu bytes",
         static_cast<unsigned long long>(source_size),
         static_cast<unsigned long long>(output_size));
@@ -1780,11 +1845,6 @@ int batch_optimize_files(
 
 // HI Cleaner matches only resource filenames ending in +hi.ytd, +hidr.ytd or +hifr.ytd.
 // Model suffixes such as _hi.ydr and _hi.yft are preserved.
-struct HiResource {
-    std::string entry_path;
-    std::uint64_t resource_size = 0;
-};
-
 std::vector<fs::path> find_unified_assets(const fs::path& input_directory,
     bool process_ytd, bool process_ydr)
 {
@@ -1824,37 +1884,49 @@ int unified_optimize_directory(
     unsigned threshold,
     bool optimize_ytd_textures,
     bool optimize_ydr_textures,
-    bool replace_high_with_medium)
+    bool replace_high_with_medium,
+    bool clean_hi_ytd,
+    bool skip_hi_ytd)
 {
-    if (!optimize_ytd_textures && !optimize_ydr_textures && !replace_high_with_medium) {
-        throw Error("Select at least one operation: --ytd, --ydr-textures, or --replace-high-with-medium");
+    if (!optimize_ytd_textures && !optimize_ydr_textures &&
+        !replace_high_with_medium && !clean_hi_ytd) {
+        throw Error("Select at least one operation: --ytd, --ydr-textures, --replace-high-with-medium, or --clean-hi");
     }
     if (!fs::exists(input_directory) || !fs::is_directory(input_directory)) {
         throw Error("Input path is not an existing directory: " + input_directory.string());
     }
-    if (output_directory.empty()) throw Error("An output directory is required; originals are never overwritten");
-    if (path_is_same_or_inside(output_directory, input_directory) ||
-        path_is_same_or_inside(input_directory, output_directory)) {
+    if (!output_directory.empty() &&
+        (path_is_same_or_inside(output_directory, input_directory) ||
+         path_is_same_or_inside(input_directory, output_directory))) {
         throw Error("Input and output directories must be separate and must not contain one another");
     }
 
     std::printf("================ UNIFIED OPTIMIZER ================\n");
     std::printf("Input:  %s\n", fs::absolute(input_directory).string().c_str());
-    std::printf("Output: %s\n", fs::absolute(output_directory).string().c_str());
+    if (output_directory.empty()) {
+        std::printf("Output: beside each source asset (automatic numbered names)\n");
+    } else {
+        std::printf("Output: %s\n", fs::absolute(output_directory).string().c_str());
+    }
     std::printf("Threshold: %u (one 50%% downsample when either side is greater)\n", threshold);
     std::printf("YTD textures: %s\n", optimize_ytd_textures ? "enabled" : "disabled");
     std::printf("Embedded YDR textures: %s\n", optimize_ydr_textures ? "enabled" : "disabled");
     std::printf("High -> Medium LOD: %s\n", replace_high_with_medium ? "enabled" : "disabled");
+    std::printf("HI Cleaner: %s\n", clean_hi_ytd ? "enabled" : "disabled");
+    std::printf("Protect +hi YTD from texture optimization: %s\n",
+        (skip_hi_ytd || clean_hi_ytd) ? "enabled" : "disabled");
     std::printf("RPF resources: YTD and YDR resources in nested archives are included.\n");
     std::printf("Safety: source files are read-only; existing output files are never overwritten.\n\n");
 
     const std::vector<fs::path> assets = find_unified_assets(
-        input_directory, optimize_ytd_textures, optimize_ydr_textures || replace_high_with_medium);
+        input_directory, optimize_ytd_textures || clean_hi_ytd,
+        optimize_ydr_textures || replace_high_with_medium);
     std::printf("[SCAN] Candidate files found: %zu\n", assets.size());
 
     BatchStats stats;
     std::uint64_t standalone_ytd_found = 0, standalone_ytd_changed = 0, standalone_ytd_failed = 0;
     std::uint64_t standalone_ydr_found = 0, standalone_ydr_changed = 0, standalone_ydr_failed = 0;
+    std::uint64_t standalone_hi_removed = 0, standalone_hi_skipped = 0;
     std::set<std::string> reserved_outputs;
 
     for (const fs::path& input_file : assets) {
@@ -1869,18 +1941,34 @@ int unified_optimize_directory(
 
         try {
             const std::string extension = lowercase_ascii(input_file.extension().string());
-            const fs::path desired_output = output_directory / relative;
+            const fs::path desired_output = output_directory.empty()
+                ? input_file : output_directory / relative;
             const fs::path output_file = make_unique_output_path(desired_output, reserved_outputs);
 
             if (extension == ".rpf") {
                 ++stats.archives_found;
                 optimize_one_archive(input_file, output_file, threshold, stats,
-                    optimize_ytd_textures, optimize_ydr_textures, replace_high_with_medium);
+                    optimize_ytd_textures, optimize_ydr_textures, replace_high_with_medium,
+                    clean_hi_ytd, skip_hi_ytd);
                 continue;
             }
 
-            if (extension == ".ytd" && optimize_ytd_textures) {
+            if (extension == ".ytd" && (optimize_ytd_textures || clean_hi_ytd)) {
                 ++standalone_ytd_found;
+                const bool is_hi_ytd = is_plus_hi_ytd_name(input_file.filename().string());
+                if (is_hi_ytd && clean_hi_ytd) {
+                    ++standalone_hi_removed;
+                    std::printf("[HI CLEANER] Excluding standalone HI YTD from optimized output (source retained): %s\n",
+                        input_file.string().c_str());
+                    continue;
+                }
+                if (is_hi_ytd && skip_hi_ytd) {
+                    ++standalone_hi_skipped;
+                    std::printf("[KEEP] %s (+hi YTD protected from texture optimization).\n",
+                        input_file.string().c_str());
+                    continue;
+                }
+                if (!optimize_ytd_textures) continue;
                 LoadedYtd loaded = load_ytd_document(input_file.string());
                 OptimizeStats current = optimize_texture_dictionary(loaded.dictionary, threshold, false);
                 if (current.resized == 0 || current.bytes_after >= current.bytes_before) {
@@ -1955,6 +2043,12 @@ int unified_optimize_directory(
         static_cast<unsigned long long>(standalone_ydr_failed));
     std::printf("High -> Medium replacements: %llu\n",
         static_cast<unsigned long long>(stats.ydr_lods_replaced));
+    std::printf("HI YTD resources removed from RPFs: %llu\n",
+        static_cast<unsigned long long>(stats.hi_ytd_removed));
+    std::printf("Standalone HI YTD files omitted: %llu\n",
+        static_cast<unsigned long long>(standalone_hi_removed));
+    std::printf("HI YTD files protected from resizing: %llu\n",
+        static_cast<unsigned long long>(stats.hi_ytd_skipped + standalone_hi_skipped));
     std::printf("Textures resized: %llu (normal maps: %llu, errors: %llu)\n",
         static_cast<unsigned long long>(stats.textures_resized),
         static_cast<unsigned long long>(stats.normal_maps_resized),
@@ -1967,6 +2061,189 @@ int unified_optimize_directory(
     return stats.archives_failed == 0 && stats.ytd_failed == 0 && stats.ydr_failed == 0 &&
            standalone_ytd_failed == 0 && standalone_ydr_failed == 0 ? 0 : 1;
 }
+
+
+int unified_optimize_files(
+    const fs::path& output_directory,
+    const std::vector<fs::path>& input_files,
+    unsigned threshold,
+    bool optimize_ytd_textures,
+    bool optimize_ydr_textures,
+    bool replace_high_with_medium,
+    bool clean_hi_ytd,
+    bool skip_hi_ytd)
+{
+    if (!optimize_ytd_textures && !optimize_ydr_textures &&
+        !replace_high_with_medium && !clean_hi_ytd) {
+        throw Error("Select at least one operation: --ytd, --ydr-textures, --replace-high-with-medium, or --clean-hi");
+    }
+    if (input_files.empty()) throw Error("Select at least one input file");
+    if (!output_directory.empty() && fs::exists(output_directory) && !fs::is_directory(output_directory)) {
+        throw Error("Output path exists but is not a directory: " + output_directory.string());
+    }
+    if (!output_directory.empty()) fs::create_directories(output_directory);
+
+    std::printf("================ UNIFIED SELECTED-FILES OPTIMIZER ================\n");
+    if (output_directory.empty()) {
+        std::printf("Output: beside each selected source file (automatic numbered names)\n");
+    } else {
+        std::printf("Output: %s\n", fs::absolute(output_directory).string().c_str());
+    }
+    std::printf("Selected files: %zu\n", input_files.size());
+    std::printf("Threshold: %u (one 50%% downsample when either side is greater)\n", threshold);
+    std::printf("YTD textures: %s\n", optimize_ytd_textures ? "enabled" : "disabled");
+    std::printf("Embedded YDR textures: %s\n", optimize_ydr_textures ? "enabled" : "disabled");
+    std::printf("High -> Medium LOD: %s\n", replace_high_with_medium ? "enabled" : "disabled");
+    std::printf("HI Cleaner: %s\n", clean_hi_ytd ? "enabled" : "disabled");
+    std::printf("Protect +hi YTD from texture optimization: %s\n",
+        (skip_hi_ytd || clean_hi_ytd) ? "enabled" : "disabled");
+    std::printf("Safety: source files are read-only; existing output files are never overwritten.\n\n");
+
+    BatchStats stats;
+    std::uint64_t standalone_ytd_found = 0, standalone_ytd_changed = 0, standalone_ytd_failed = 0;
+    std::uint64_t standalone_ydr_found = 0, standalone_ydr_changed = 0, standalone_ydr_failed = 0;
+    std::uint64_t standalone_hi_removed = 0, standalone_hi_skipped = 0;
+    std::set<std::string> reserved_outputs;
+    std::set<std::string> seen_inputs;
+
+    for (const fs::path& input_file : input_files) {
+        try {
+            if (!fs::exists(input_file) || !fs::is_regular_file(input_file)) {
+                throw Error("Input is not an existing regular file: " + input_file.string());
+            }
+            const std::string input_key = lowercase_ascii(
+                fs::absolute(input_file).lexically_normal().generic_string());
+            if (!seen_inputs.insert(input_key).second) {
+                std::printf("[SKIP] Duplicate selection: %s\n", input_file.string().c_str());
+                continue;
+            }
+
+            const std::string extension = lowercase_ascii(input_file.extension().string());
+            if (extension != ".rpf" && extension != ".ytd" && extension != ".ydr") {
+                throw Error("Unsupported input extension; select only .rpf, .ytd or .ydr files");
+            }
+
+            const fs::path desired_output = output_directory.empty()
+                ? input_file : output_directory / input_file.filename();
+            const fs::path output_file = make_unique_output_path(desired_output, reserved_outputs);
+
+            if (extension == ".rpf") {
+                ++stats.archives_found;
+                optimize_one_archive(input_file, output_file, threshold, stats,
+                    optimize_ytd_textures, optimize_ydr_textures,
+                    replace_high_with_medium, clean_hi_ytd, skip_hi_ytd);
+                continue;
+            }
+
+            if (extension == ".ytd") {
+                ++standalone_ytd_found;
+                const bool is_hi_ytd = is_plus_hi_ytd_name(input_file.filename().string());
+                if (is_hi_ytd && clean_hi_ytd) {
+                    ++standalone_hi_removed;
+                    std::printf("[HI CLEANER] Excluding selected standalone HI YTD from output (source retained): %s\n",
+                        input_file.string().c_str());
+                    continue;
+                }
+                if (is_hi_ytd && skip_hi_ytd) {
+                    ++standalone_hi_skipped;
+                    std::printf("[KEEP] %s (+hi YTD protected from texture optimization).\n",
+                        input_file.string().c_str());
+                    continue;
+                }
+                if (!optimize_ytd_textures) {
+                    std::printf("[KEEP] %s (YTD optimization is disabled).\n", input_file.string().c_str());
+                    continue;
+                }
+
+                LoadedYtd loaded = load_ytd_document(input_file.string());
+                OptimizeStats current = optimize_texture_dictionary(loaded.dictionary, threshold, false);
+                if (current.resized == 0 || current.bytes_after >= current.bytes_before) {
+                    std::printf("[KEEP] %s (no eligible texture changes)\n", input_file.string().c_str());
+                    continue;
+                }
+                save_ytd_atomically(loaded.dictionary, loaded.game, output_file);
+                ++standalone_ytd_changed;
+                stats.textures_resized += current.resized;
+                stats.normal_maps_resized += current.normal_maps_resized;
+                stats.textures_failed += current.failed;
+                stats.texture_bytes_before += current.bytes_before;
+                stats.texture_bytes_after += current.bytes_after;
+                std::printf("[YTD] Saved: %s\n", output_file.string().c_str());
+                continue;
+            }
+
+            if (extension == ".ydr") {
+                ++standalone_ydr_found;
+                if (!optimize_ydr_textures && !replace_high_with_medium) {
+                    std::printf("[KEEP] %s (YDR operations are disabled).\n", input_file.string().c_str());
+                    continue;
+                }
+                LoadedYdr loaded = load_ydr_document(input_file.string());
+                YdrProcessResult operation = apply_ydr_operations(
+                    loaded.drawable, threshold, optimize_ydr_textures,
+                    replace_high_with_medium, true);
+                if (!operation.changed()) {
+                    std::printf("[KEEP] %s (selected operations made no changes)\n", input_file.string().c_str());
+                    continue;
+                }
+                save_ydr_atomically(loaded.drawable, loaded.game, output_file);
+                ++standalone_ydr_changed;
+                stats.textures_resized += operation.texture_stats.resized;
+                stats.normal_maps_resized += operation.texture_stats.normal_maps_resized;
+                stats.textures_failed += operation.texture_stats.failed;
+                stats.texture_bytes_before += operation.texture_stats.bytes_before;
+                stats.texture_bytes_after += operation.texture_stats.bytes_after;
+                if (operation.high_lod_replaced) ++stats.ydr_lods_replaced;
+                std::printf("[YDR] Saved and verified: %s\n", output_file.string().c_str());
+            }
+        }
+        catch (const std::exception& error) {
+            const std::string extension = lowercase_ascii(input_file.extension().string());
+            if (extension == ".rpf") ++stats.archives_failed;
+            else if (extension == ".ytd") ++standalone_ytd_failed;
+            else if (extension == ".ydr") ++standalone_ydr_failed;
+            std::fprintf(stderr, "[FAILED] %s: %s\n", input_file.string().c_str(), error.what());
+        }
+    }
+
+    const std::uint64_t texture_saved = stats.texture_bytes_before >= stats.texture_bytes_after
+        ? stats.texture_bytes_before - stats.texture_bytes_after : 0;
+    const double texture_percent = stats.texture_bytes_before
+        ? 100.0 * static_cast<double>(texture_saved) / static_cast<double>(stats.texture_bytes_before) : 0.0;
+    std::printf("\n================ SELECTED-FILES SUMMARY ================\n");
+    std::printf("RPF found / rebuilt / failed: %llu / %llu / %llu\n",
+        static_cast<unsigned long long>(stats.archives_found),
+        static_cast<unsigned long long>(stats.archives_written),
+        static_cast<unsigned long long>(stats.archives_failed));
+    std::printf("Standalone YTD found / changed / failed: %llu / %llu / %llu\n",
+        static_cast<unsigned long long>(standalone_ytd_found),
+        static_cast<unsigned long long>(standalone_ytd_changed),
+        static_cast<unsigned long long>(standalone_ytd_failed));
+    std::printf("Standalone YDR found / changed / failed: %llu / %llu / %llu\n",
+        static_cast<unsigned long long>(standalone_ydr_found),
+        static_cast<unsigned long long>(standalone_ydr_changed),
+        static_cast<unsigned long long>(standalone_ydr_failed));
+    std::printf("High -> Medium replacements: %llu\n",
+        static_cast<unsigned long long>(stats.ydr_lods_replaced));
+    std::printf("HI YTD resources removed from RPFs: %llu\n",
+        static_cast<unsigned long long>(stats.hi_ytd_removed));
+    std::printf("Standalone HI YTD files omitted: %llu\n",
+        static_cast<unsigned long long>(standalone_hi_removed));
+    std::printf("HI YTD files protected from resizing: %llu\n",
+        static_cast<unsigned long long>(stats.hi_ytd_skipped + standalone_hi_skipped));
+    std::printf("Textures resized: %llu (normal maps: %llu, errors: %llu)\n",
+        static_cast<unsigned long long>(stats.textures_resized),
+        static_cast<unsigned long long>(stats.normal_maps_resized),
+        static_cast<unsigned long long>(stats.textures_failed));
+    std::printf("Texture payload saved: %llu bytes (%.2f MiB, %.2f%%)\n",
+        static_cast<unsigned long long>(texture_saved),
+        static_cast<double>(texture_saved) / (1024.0 * 1024.0), texture_percent);
+    std::printf("[DONE] Selected-files scan complete. Input files were not modified.\n");
+
+    return stats.archives_failed == 0 && stats.ytd_failed == 0 && stats.ydr_failed == 0 &&
+           standalone_ytd_failed == 0 && standalone_ydr_failed == 0 ? 0 : 1;
+}
+
 
 struct HiCleanStats {
     std::uint64_t archives_found = 0;
@@ -2043,11 +2320,6 @@ void validate_hi_rpf_structure(const Rpf& archive) {
         }
     }
 }
-
-struct OpenedHiChild {
-    Rpf archive;
-    bool used_open_fallback = false;
-};
 
 OpenedHiChild open_nested_archive_for_hi(const Rpf& parent, int entry_index) {
     const RpfEntry& entry = parent.entries().at(static_cast<std::size_t>(entry_index));
@@ -2169,9 +2441,10 @@ RpfBuilder build_hi_clean_builder(
     const Rpf& archive,
     const std::string& prefix,
     const std::set<std::string>& normalized_matches,
+    const std::set<std::string>& rewrite_nested_paths,
     RpfEncryption output_encryption,
-    bool opened_with_open_fallback = false,
-    unsigned depth = 0)
+    bool opened_with_open_fallback,
+    unsigned depth)
 {
     if (depth > 32) {
         throw Error("Nested RPF depth exceeds the safety limit while rebuilding");
@@ -2206,10 +2479,11 @@ RpfBuilder build_hi_clean_builder(
 
         const std::string full_path = prefix + entry.path;
         if (entry.is_archive()) {
-            if (hi_match_exists_below(full_path, normalized_matches)) {
+            if (hi_match_exists_below(full_path, normalized_matches) ||
+                hi_match_exists_below(full_path, rewrite_nested_paths)) {
                 OpenedHiChild nested = open_nested_archive_for_hi(archive, static_cast<int>(i));
                 RpfBuilder nested_builder = build_hi_clean_builder(
-                    nested.archive, full_path + "/", normalized_matches,
+                    nested.archive, full_path + "/", normalized_matches, rewrite_nested_paths,
                     output_encryption, nested.used_open_fallback, depth + 1);
                 builder.add_archive(entry.path, std::move(nested_builder));
             } else {
@@ -2289,7 +2563,7 @@ bool clean_hi_one_archive(
     // Build the in-memory plan even during dry-run. This exercises the same
     // fallback/encrypted-entry safety checks without writing any output.
     RpfBuilder builder = build_hi_clean_builder(
-        source, "", normalized_matches, source.encryption(), false);
+        source, "", normalized_matches, {}, source.encryption(), false, 0);
 
     if (dry_run) {
         std::printf("[DRY-RUN] Preview and rebuild-safety checks passed. No archive was changed or written.\n");
@@ -2829,16 +3103,56 @@ int main(int argc, char* argv[]) {
             bool optimize_ytd = false;
             bool optimize_ydr_textures = false;
             bool replace_high = false;
+            bool clean_hi_ytd = false;
+            bool skip_hi_ytd = false;
             for (int i = first_option; i < argc; ++i) {
                 const std::string option = argv[i];
                 if (option == "--ytd") optimize_ytd = true;
                 else if (option == "--ydr-textures") optimize_ydr_textures = true;
                 else if (option == "--replace-high-with-medium") replace_high = true;
+                else if (option == "--clean-hi") clean_hi_ytd = true;
+                else if (option == "--skip-hi-ytd") skip_hi_ytd = true;
                 else throw Error("Unknown unified-optimize option: " + option);
             }
             return unified_optimize_directory(
                 fs::path(argv[2]), fs::path(argv[3]), threshold,
-                optimize_ytd, optimize_ydr_textures, replace_high);
+                optimize_ytd, optimize_ydr_textures, replace_high,
+                clean_hi_ytd, skip_hi_ytd);
+        }
+
+        if (command == "unified-optimize-files") {
+            if (argc < 5) {
+                print_usage();
+                return 2;
+            }
+            unsigned threshold = 128u;
+            int first_option = 3;
+            if (first_option < argc && argv[first_option][0] != '-') {
+                threshold = parse_threshold(argv[first_option]);
+                ++first_option;
+            }
+            bool optimize_ytd = false;
+            bool optimize_ydr_textures = false;
+            bool replace_high = false;
+            bool clean_hi_ytd = false;
+            bool skip_hi_ytd = false;
+            std::vector<fs::path> selected_files;
+            for (int i = first_option; i < argc; ++i) {
+                const std::string option = argv[i];
+                if (option == "--ytd") optimize_ytd = true;
+                else if (option == "--ydr-textures") optimize_ydr_textures = true;
+                else if (option == "--replace-high-with-medium") replace_high = true;
+                else if (option == "--clean-hi") clean_hi_ytd = true;
+                else if (option == "--skip-hi-ytd") skip_hi_ytd = true;
+                else if (!option.empty() && option[0] == '-')
+                    throw Error("Unknown unified-optimize-files option: " + option);
+                else selected_files.emplace_back(option);
+            }
+            if (selected_files.empty()) throw Error("At least one input file is required");
+            return unified_optimize_files(
+                fs::path(argv[2]), selected_files, threshold,
+                optimize_ytd, optimize_ydr_textures, replace_high,
+                clean_hi_ytd, skip_hi_ytd);
         }
 
         if (command == "ytd-optimize-rpf") {
