@@ -149,9 +149,9 @@ bool is_safe_component(const std::string& name) {
     if (name.back() == '.' || name.back() == ' ') {
         return false;
     }
-    constexpr const char* invalid = "<>:\"/\\|?*";
+    constexpr std::string_view invalid = "<>:\"/\\|?*";
     for (unsigned char ch : name) {
-        if (ch < 32 || std::string(invalid).find(static_cast<char>(ch)) != std::string::npos) {
+        if (ch < 32 || invalid.find(static_cast<char>(ch)) != std::string_view::npos) {
             return false;
         }
     }
@@ -303,11 +303,11 @@ void print_ytd_info(const TextureDictionary& txd) {
 
 std::string safe_texture_filename(const std::string& original, std::size_t index) {
     std::string name = original;
-    constexpr const char* invalid = "<>:\"/\\|?*";
+    constexpr std::string_view invalid = "<>:\"/\\|?*";
 
     for (char& ch : name) {
         const unsigned char uch = static_cast<unsigned char>(ch);
-        if (uch < 32 || std::string(invalid).find(ch) != std::string::npos) {
+        if (uch < 32 || invalid.find(ch) != std::string_view::npos) {
             ch = '_';
         }
     }
@@ -431,6 +431,14 @@ LoadedYtd load_ytd_document_from_rpf(
     result.game = rsc::game_of("ytd", resource.version);
     result.dictionary = read_ytd(data);
     return result;
+}
+
+bool is_ascii_digits(const char* text) {
+    if (!text || !*text) return false;
+    for (const char* p = text; *p; ++p) {
+        if (*p < '0' || *p > '9') return false;
+    }
+    return true;
 }
 
 unsigned parse_threshold(const char* text) {
@@ -1887,7 +1895,7 @@ int batch_optimize_directory(
         static_cast<unsigned long long>(stats.archive_bytes_after));
     std::printf("[DONE] Batch scan complete. Source directory was not modified.\n");
 
-    return stats.archives_failed == 0 ? 0 : 1;
+    return unified_result_code(stats, 0, 0, 0, 0);
 }
 
 
@@ -1961,7 +1969,7 @@ int batch_optimize_files(
         static_cast<unsigned long long>(stats.archive_bytes_before),
         static_cast<unsigned long long>(stats.archive_bytes_after));
     std::printf("[DONE] Selected-file optimization complete. Source archives were not modified.\n");
-    return stats.archives_failed == 0 ? 0 : 1;
+    return unified_result_code(stats, 0, 0, 0, 0);
 }
 
 
@@ -2018,10 +2026,13 @@ int unified_optimize_directory(
     if (!fs::exists(input_directory) || !fs::is_directory(input_directory)) {
         throw Error("Input path is not an existing directory: " + input_directory.string());
     }
-    if (!output_directory.empty() &&
-        (path_is_same_or_inside(output_directory, input_directory) ||
-         path_is_same_or_inside(input_directory, output_directory))) {
-        throw Error("Input and output directories must be separate and must not contain one another");
+    if (!output_directory.empty()) {
+        const bool same_directory = paths_are_equal(input_directory, output_directory);
+        if (!same_directory &&
+            (path_is_same_or_inside(output_directory, input_directory) ||
+             path_is_same_or_inside(input_directory, output_directory))) {
+            throw Error("Input and output directories must be separate, or exactly the same directory");
+        }
     }
 
     std::printf("================ UNIFIED OPTIMIZER ================\n");
@@ -2902,7 +2913,8 @@ int batch_clean_hi_directory(
     }
     std::printf("[DONE] %s. Source directory was not modified.\n",
         dry_run ? "Preview complete" : "Batch cleaning complete");
-    return stats.archives_failed == 0 ? 0 : 1;
+    if (stats.archives_failed == 0) return 0;
+    return stats.archives_rebuilt > 0 ? 2 : 1;
 }
 
 
@@ -2975,7 +2987,8 @@ int batch_clean_hi_files(
     }
     std::printf("[DONE] %s. Source archives were not modified.\n",
         dry_run ? "Preview complete" : "Selected-file cleaning complete");
-    return stats.archives_failed == 0 ? 0 : 1;
+    if (stats.archives_failed == 0) return 0;
+    return stats.archives_rebuilt > 0 ? 2 : 1;
 }
 
 int main(int argc, char* argv[]) {
@@ -3263,7 +3276,7 @@ int main(int argc, char* argv[]) {
             }
             unsigned threshold = 128u;
             int first_option = 3;
-            if (first_option < argc && argv[first_option][0] != '-') {
+            if (first_option < argc && is_ascii_digits(argv[first_option])) {
                 threshold = parse_threshold(argv[first_option]);
                 ++first_option;
             }
