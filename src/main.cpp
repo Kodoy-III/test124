@@ -4,6 +4,7 @@
 #include <cstring>
 #include <cstdio>
 #include <cmath>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <set>
@@ -1150,6 +1151,104 @@ struct BatchStats {
     std::uint64_t archive_bytes_before = 0;
     std::uint64_t archive_bytes_after = 0;
 };
+using UnifiedClock = std::chrono::steady_clock;
+
+int unified_result_code(
+    const BatchStats& stats,
+    std::uint64_t standalone_ytd_failed,
+    std::uint64_t standalone_ydr_failed,
+    std::uint64_t standalone_ytd_changed,
+    std::uint64_t standalone_ydr_changed)
+{
+    const std::uint64_t failures =
+        stats.archives_failed + stats.ytd_failed + stats.ydr_failed +
+        standalone_ytd_failed + standalone_ydr_failed + stats.textures_failed;
+    const std::uint64_t successful_outputs =
+        stats.archives_written + standalone_ytd_changed + standalone_ydr_changed;
+
+    if (failures == 0) return 0;
+    return successful_outputs > 0 ? 2 : 1;
+}
+
+void print_unified_run_footer(
+    const BatchStats& stats,
+    std::uint64_t standalone_ytd_failed,
+    std::uint64_t standalone_ydr_failed,
+    std::uint64_t standalone_ytd_changed,
+    std::uint64_t standalone_ydr_changed,
+    UnifiedClock::time_point run_started)
+{
+    const std::uint64_t skipped_archives =
+        stats.archives_no_matching_resources + stats.archives_no_changes +
+        stats.archives_existing_output;
+    const std::uint64_t failures =
+        stats.archives_failed + stats.ytd_failed + stats.ydr_failed +
+        standalone_ytd_failed + standalone_ydr_failed + stats.textures_failed;
+    const std::uint64_t successful_outputs =
+        stats.archives_written + standalone_ytd_changed + standalone_ydr_changed;
+    const int result_code = unified_result_code(
+        stats, standalone_ytd_failed, standalone_ydr_failed,
+        standalone_ytd_changed, standalone_ydr_changed);
+
+    std::printf("\n================ FINAL RUN REPORT ================\n");
+    std::printf("RPF archives skipped (no matches / no changes / output exists): %llu\n",
+        static_cast<unsigned long long>(skipped_archives));
+
+    if (stats.archive_bytes_before > 0 || stats.archive_bytes_after > 0) {
+        if (stats.archive_bytes_before >= stats.archive_bytes_after) {
+            const std::uint64_t saved = stats.archive_bytes_before - stats.archive_bytes_after;
+            const double percent = stats.archive_bytes_before
+                ? 100.0 * static_cast<double>(saved) /
+                    static_cast<double>(stats.archive_bytes_before) : 0.0;
+            std::printf("RPF data: %llu -> %llu bytes (saved %llu bytes, %.2f MiB, %.2f%%)\n",
+                static_cast<unsigned long long>(stats.archive_bytes_before),
+                static_cast<unsigned long long>(stats.archive_bytes_after),
+                static_cast<unsigned long long>(saved),
+                static_cast<double>(saved) / (1024.0 * 1024.0), percent);
+        } else {
+            const std::uint64_t growth = stats.archive_bytes_after - stats.archive_bytes_before;
+            std::printf("RPF data: %llu -> %llu bytes (grew by %llu bytes, %.2f MiB)\n",
+                static_cast<unsigned long long>(stats.archive_bytes_before),
+                static_cast<unsigned long long>(stats.archive_bytes_after),
+                static_cast<unsigned long long>(growth),
+                static_cast<double>(growth) / (1024.0 * 1024.0));
+        }
+    } else {
+        std::printf("RPF data size: no archives were rebuilt.\n");
+    }
+
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        UnifiedClock::now() - run_started).count();
+    const auto hours = elapsed_ms / 3600000;
+    const auto minutes = (elapsed_ms / 60000) % 60;
+    const auto seconds = (elapsed_ms / 1000) % 60;
+    const auto milliseconds = elapsed_ms % 1000;
+    std::printf("Elapsed time: %02llu:%02llu:%02llu.%03llu (HH:MM:SS.mmm)\n",
+        static_cast<unsigned long long>(hours),
+        static_cast<unsigned long long>(minutes),
+        static_cast<unsigned long long>(seconds),
+        static_cast<unsigned long long>(milliseconds));
+    std::printf("Successful output files: %llu | Processing errors: %llu\n",
+        static_cast<unsigned long long>(successful_outputs),
+        static_cast<unsigned long long>(failures));
+
+    if (result_code == 0) {
+        std::printf("[RESULT] SUCCESS (exit code 0): no processing errors were reported.\n");
+        if (successful_outputs > 0) {
+            std::printf("[NEXT] Inspect the generated files in OpenIV, then test a copy in GTA V before replacing originals.\n");
+        } else {
+            std::printf("[NEXT] No files needed rebuilding. Check the [SKIP] messages if you expected output.\n");
+        }
+    } else if (result_code == 2) {
+        std::printf("[RESULT] PARTIAL SUCCESS (exit code 2): output was created, but some resources or files failed.\n");
+        std::printf("[NEXT] Review the [YTD ERROR], [YDR ERROR] and [FAILED] messages above.\n");
+        std::printf("[NEXT] Inspect the output in OpenIV and test a copy in GTA V before using it.\n");
+    } else {
+        std::printf("[RESULT] FAILED (exit code 1): errors occurred and no successful output was produced.\n");
+        std::printf("[NEXT] Do not use the output. Review the first error above and retry with a disposable input copy.\n");
+    }
+    std::printf("[INFO] Original input files were not modified.\n");
+}
 
 struct TextureCheck {
     std::string name;
@@ -1888,6 +1987,7 @@ int unified_optimize_directory(
     bool clean_hi_ytd,
     bool skip_hi_ytd)
 {
+    const auto run_started = UnifiedClock::now();
     if (!optimize_ytd_textures && !optimize_ydr_textures &&
         !replace_high_with_medium && !clean_hi_ytd) {
         throw Error("Select at least one operation: --ytd, --ydr-textures, --replace-high-with-medium, or --clean-hi");
@@ -2056,10 +2156,12 @@ int unified_optimize_directory(
     std::printf("Texture payload saved: %llu bytes (%.2f MiB, %.2f%%)\n",
         static_cast<unsigned long long>(texture_saved),
         static_cast<double>(texture_saved) / (1024.0 * 1024.0), texture_percent);
-    std::printf("[DONE] Unified scan complete. Input files were not modified.\n");
+    std::printf("[DONE] Unified scan complete.\n");
+    print_unified_run_footer(stats, standalone_ytd_failed, standalone_ydr_failed,
+        standalone_ytd_changed, standalone_ydr_changed, run_started);
 
-    return stats.archives_failed == 0 && stats.ytd_failed == 0 && stats.ydr_failed == 0 &&
-           standalone_ytd_failed == 0 && standalone_ydr_failed == 0 ? 0 : 1;
+    return unified_result_code(stats, standalone_ytd_failed, standalone_ydr_failed,
+        standalone_ytd_changed, standalone_ydr_changed);
 }
 
 
@@ -2073,6 +2175,7 @@ int unified_optimize_files(
     bool clean_hi_ytd,
     bool skip_hi_ytd)
 {
+    const auto run_started = UnifiedClock::now();
     if (!optimize_ytd_textures && !optimize_ydr_textures &&
         !replace_high_with_medium && !clean_hi_ytd) {
         throw Error("Select at least one operation: --ytd, --ydr-textures, --replace-high-with-medium, or --clean-hi");
@@ -2215,6 +2318,14 @@ int unified_optimize_files(
         static_cast<unsigned long long>(stats.archives_found),
         static_cast<unsigned long long>(stats.archives_written),
         static_cast<unsigned long long>(stats.archives_failed));
+    std::printf("YTD resources inside RPF found / changed / failed: %llu / %llu / %llu\n",
+        static_cast<unsigned long long>(stats.ytd_found),
+        static_cast<unsigned long long>(stats.ytd_changed),
+        static_cast<unsigned long long>(stats.ytd_failed));
+    std::printf("YDR resources inside RPF found / changed / failed: %llu / %llu / %llu\n",
+        static_cast<unsigned long long>(stats.ydr_found),
+        static_cast<unsigned long long>(stats.ydr_changed),
+        static_cast<unsigned long long>(stats.ydr_failed));
     std::printf("Standalone YTD found / changed / failed: %llu / %llu / %llu\n",
         static_cast<unsigned long long>(standalone_ytd_found),
         static_cast<unsigned long long>(standalone_ytd_changed),
@@ -2238,10 +2349,12 @@ int unified_optimize_files(
     std::printf("Texture payload saved: %llu bytes (%.2f MiB, %.2f%%)\n",
         static_cast<unsigned long long>(texture_saved),
         static_cast<double>(texture_saved) / (1024.0 * 1024.0), texture_percent);
-    std::printf("[DONE] Selected-files scan complete. Input files were not modified.\n");
+    std::printf("[DONE] Selected-files scan complete.\n");
+    print_unified_run_footer(stats, standalone_ytd_failed, standalone_ydr_failed,
+        standalone_ytd_changed, standalone_ydr_changed, run_started);
 
-    return stats.archives_failed == 0 && stats.ytd_failed == 0 && stats.ydr_failed == 0 &&
-           standalone_ytd_failed == 0 && standalone_ydr_failed == 0 ? 0 : 1;
+    return unified_result_code(stats, standalone_ytd_failed, standalone_ydr_failed,
+        standalone_ytd_changed, standalone_ydr_changed);
 }
 
 

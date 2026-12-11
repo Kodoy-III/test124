@@ -1047,6 +1047,9 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         if (exitCode == 0) {
             SetStatus(L"Completed");
             AppendLog(L"\r\n[GUI] Completed successfully (exit code 0).\r\n");
+        } else if (exitCode == 2) {
+            SetStatus(L"Completed with warnings");
+            AppendLog(L"\r\n[GUI] Partial success: output was created, but some resources or files failed. Review the final report above (exit code 2).\r\n");
         } else {
             SetStatus(L"Failed");
             AppendLog(L"\r\n[GUI] Process finished with exit code: " + std::to_wstring(exitCode) + L"\r\n");

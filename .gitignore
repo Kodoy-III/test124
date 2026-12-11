@@ -1,0 +1,43 @@
+$repoRoot = git rev-parse --show-toplevel
+
+@'
+# CMake build directories
+**/build/
+**/build-*/
+**/cmake-build*/
+**/CMakeFiles/
+**/_deps/
+
+# CMake generated files
+**/CMakeCache.txt
+**/cmake_install.cmake
+**/compile_commands.json
+**/CTestTestfile.cmake
+
+# Ninja
+**/build.ninja
+**/rules.ninja
+**/.ninja_deps
+**/.ninja_log
+
+# Compiled files
+*.o
+*.obj
+*.a
+*.lib
+*.pdbs
+*.ilk
+*.exp
+
+# Visual Studio
+.vs/
+**/.vs/
+*.user
+*.suo
+
+# Temporary files and logs
+*.log
+*.tmp
+*.bak
+*.gta5optimizer.tmp
+'@ | Set-Content -LiteralPath (Join-Path $repoRoot ".gitignore") -Encoding utf8
