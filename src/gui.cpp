@@ -74,6 +74,9 @@ constexpr int ID_UNIFIED_YTD = 1706;
 constexpr int ID_UNIFIED_YDR_TEXTURES = 1707;
 constexpr int ID_UNIFIED_REPLACE_LOD = 1708;
 constexpr int ID_UNIFIED_RUN = 1709;
+constexpr int ID_UNIFIED_CLEAN_HI = 1710;
+constexpr int ID_UNIFIED_SKIP_HI = 1711;
+constexpr int ID_UNIFIED_INPUT_FILES_BROWSE = 1712;
 constexpr int ID_RPF_INPUT = 1401;
 constexpr int ID_RPF_INPUT_BROWSE = 1402;
 constexpr int ID_RPF_ENTRY = 1403;
@@ -109,6 +112,7 @@ struct AppState {
     HFONT fontBold = nullptr;
     HFONT fontSmall = nullptr;
     bool busy = false;
+    bool stopRequested = false;
     std::thread worker;
     std::mutex processMutex;
     HANDLE childProcess = nullptr;
@@ -119,6 +123,18 @@ AppState g;
 struct RunComplete {
     DWORD exitCode = 1;
 };
+
+std::wstring TrimAndUnquote(std::wstring text) {
+    auto isSpace = [](wchar_t ch) { return ch == L' ' || ch == L'\t' || ch == L'\r' || ch == L'\n'; };
+    while (!text.empty() && isSpace(text.front())) text.erase(text.begin());
+    while (!text.empty() && isSpace(text.back())) text.pop_back();
+    if (text.size() >= 2 && text.front() == L'"' && text.back() == L'"') {
+        text = text.substr(1, text.size() - 2);
+        while (!text.empty() && isSpace(text.front())) text.erase(text.begin());
+        while (!text.empty() && isSpace(text.back())) text.pop_back();
+    }
+    return text;
+}
 
 std::wstring GetText(HWND control) {
     const int length = GetWindowTextLengthW(control);
@@ -132,25 +148,72 @@ void SetStatus(const std::wstring& text) {
     if (g.status) SetWindowTextW(g.status, text.c_str());
 }
 
+std::wstring NormalizeNewlines(const std::wstring& text) {
+    std::wstring normalized;
+    normalized.reserve(text.size() + 16);
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == L'\n' && (i == 0 || text[i - 1] != L'\r')) {
+            normalized.push_back(L'\r');
+        }
+        normalized.push_back(text[i]);
+    }
+    return normalized;
+}
+
 void AppendLog(const std::wstring& text) {
     if (!g.log || text.empty()) return;
+    const std::wstring normalized = NormalizeNewlines(text);
     const int length = GetWindowTextLengthW(g.log);
     SendMessageW(g.log, EM_SETSEL, static_cast<WPARAM>(length), static_cast<LPARAM>(length));
-    SendMessageW(g.log, EM_REPLACESEL, FALSE, reinterpret_cast<LPARAM>(text.c_str()));
+    SendMessageW(g.log, EM_REPLACESEL, FALSE, reinterpret_cast<LPARAM>(normalized.c_str()));
     SendMessageW(g.log, EM_SCROLLCARET, 0, 0);
+}
+
+// Returns the number of trailing bytes that form an incomplete UTF-8 sequence
+// at the end of `bytes`, so a chunked ReadFile buffer won't split a character.
+std::size_t IncompleteUtf8TailLength(const std::string& bytes) {
+    const std::size_t size = bytes.size();
+    if (size == 0) return 0;
+
+    std::size_t cont = 0;
+    while (cont < 3 && cont < size) {
+        const auto b = static_cast<unsigned char>(bytes[size - 1 - cont]);
+        if ((b & 0xC0u) == 0x80u) {
+            ++cont;
+        } else {
+            break;
+        }
+    }
+    if (cont == size) return cont; // All trailing bytes are continuation bytes.
+
+    const auto lead = static_cast<unsigned char>(bytes[size - 1 - cont]);
+    std::size_t expected = 1;
+    if ((lead & 0x80u) == 0x00u) expected = 1;
+    else if ((lead & 0xE0u) == 0xC0u) expected = 2;
+    else if ((lead & 0xF0u) == 0xE0u) expected = 3;
+    else if ((lead & 0xF8u) == 0xF0u) expected = 4;
+    else return 0; // Invalid lead byte; let decoder handle it.
+
+    const std::size_t available = cont + 1;
+    return available < expected ? available : 0;
 }
 
 std::wstring DecodeOutput(const std::string& bytes) {
     if (bytes.empty()) return {};
-    int count = MultiByteToWideChar(CP_UTF8, 0, bytes.data(), static_cast<int>(bytes.size()), nullptr, 0);
+    // MB_ERR_INVALID_CHARS ensures invalid UTF-8 (e.g., CP_ACP paths from CLI)
+    // actually fails and falls back to CP_ACP instead of silently producing U+FFFD.
     UINT codePage = CP_UTF8;
+    int count = MultiByteToWideChar(codePage, MB_ERR_INVALID_CHARS,
+        bytes.data(), static_cast<int>(bytes.size()), nullptr, 0);
     if (count <= 0) {
         codePage = CP_ACP;
-        count = MultiByteToWideChar(codePage, 0, bytes.data(), static_cast<int>(bytes.size()), nullptr, 0);
+        count = MultiByteToWideChar(codePage, 0,
+            bytes.data(), static_cast<int>(bytes.size()), nullptr, 0);
+        if (count <= 0) return L"[Output decoding failed]\r\n";
     }
-    if (count <= 0) return L"[Output decoding failed]\r\n";
     std::wstring result(static_cast<std::size_t>(count), L'\0');
-    MultiByteToWideChar(codePage, 0, bytes.data(), static_cast<int>(bytes.size()), result.data(), count);
+    MultiByteToWideChar(codePage, codePage == CP_UTF8 ? MB_ERR_INVALID_CHARS : 0,
+        bytes.data(), static_cast<int>(bytes.size()), result.data(), count);
     return result;
 }
 
@@ -194,13 +257,18 @@ void PostLog(HWND window, std::wstring line) {
     if (!PostMessageW(window, WM_APP_LOG, 0, reinterpret_cast<LPARAM>(payload))) delete payload;
 }
 
+void PostDone(HWND window, DWORD exitCode) {
+    auto* result = new (std::nothrow) RunComplete{exitCode};
+    if (!result) return;
+    if (!PostMessageW(window, WM_APP_DONE, 0, reinterpret_cast<LPARAM>(result))) delete result;
+}
+
 void RunBackend(HWND window, std::vector<std::wstring> arguments) {
     const std::wstring cliPath = GetExecutableDirectory() + L"\\GTA5Optimizer.exe";
     if (GetFileAttributesW(cliPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
         PostLog(window, L"[GUI ERROR] GTA5Optimizer.exe was not found next to the GUI.\r\n"
                          L"Keep both executables in the same folder (normally build\\bin).\r\n");
-        auto* result = new (std::nothrow) RunComplete{ERROR_FILE_NOT_FOUND};
-        PostMessageW(window, WM_APP_DONE, 0, reinterpret_cast<LPARAM>(result));
+        PostDone(window, ERROR_FILE_NOT_FOUND);
         return;
     }
 
@@ -212,9 +280,8 @@ void RunBackend(HWND window, std::vector<std::wstring> arguments) {
     // CreateProcessW accepts a command line of at most 32,767 UTF-16 code units,
     // including the terminating NUL. Refuse oversized multi-file selections clearly.
     if (commandLine.size() >= 32767) {
-        PostLog(window, L"[GUI ERROR] Too many files or path characters were selected for one Windows process command. Select fewer RPF files per run.\r\n");
-        auto* result = new (std::nothrow) RunComplete{ERROR_FILENAME_EXCED_RANGE};
-        if (!PostMessageW(window, WM_APP_DONE, 0, reinterpret_cast<LPARAM>(result))) delete result;
+        PostLog(window, L"[GUI ERROR] Too many files or path characters were selected for one Windows process command. Select fewer files per run.\r\n");
+        PostDone(window, ERROR_FILENAME_EXCED_RANGE);
         return;
     }
 
@@ -227,9 +294,9 @@ void RunBackend(HWND window, std::vector<std::wstring> arguments) {
     HANDLE readPipe = nullptr;
     HANDLE writePipe = nullptr;
     if (!CreatePipe(&readPipe, &writePipe, &security, 0)) {
+        const DWORD error = GetLastError();
         PostLog(window, L"[GUI ERROR] Could not create the process output pipe.\r\n");
-        auto* result = new (std::nothrow) RunComplete{GetLastError()};
-        PostMessageW(window, WM_APP_DONE, 0, reinterpret_cast<LPARAM>(result));
+        PostDone(window, error);
         return;
     }
     SetHandleInformation(readPipe, HANDLE_FLAG_INHERIT, 0);
@@ -244,8 +311,7 @@ void RunBackend(HWND window, std::vector<std::wstring> arguments) {
         CloseHandle(readPipe);
         CloseHandle(writePipe);
         PostLog(window, L"[GUI ERROR] Could not open the NUL input handle. Windows error: " + std::to_wstring(error) + L"\r\n");
-        auto* result = new (std::nothrow) RunComplete{error};
-        if (!PostMessageW(window, WM_APP_DONE, 0, reinterpret_cast<LPARAM>(result))) delete result;
+        PostDone(window, error);
         return;
     }
 
@@ -269,8 +335,7 @@ void RunBackend(HWND window, std::vector<std::wstring> arguments) {
         const DWORD error = GetLastError();
         CloseHandle(readPipe);
         PostLog(window, L"[GUI ERROR] Could not start the CLI backend. Windows error: " + std::to_wstring(error) + L"\r\n");
-        auto* result = new (std::nothrow) RunComplete{error};
-        PostMessageW(window, WM_APP_DONE, 0, reinterpret_cast<LPARAM>(result));
+        PostDone(window, error);
         return;
     }
 
@@ -286,9 +351,11 @@ void RunBackend(HWND window, std::vector<std::wstring> arguments) {
     DWORD bytesRead = 0;
     while (ReadFile(readPipe, buffer, sizeof(buffer), &bytesRead, nullptr) && bytesRead > 0) {
         pending.append(buffer, buffer + bytesRead);
-        if (pending.size() >= 2048) {
-            PostLog(window, DecodeOutput(pending));
-            pending.clear();
+        const std::size_t tail = IncompleteUtf8TailLength(pending);
+        const std::size_t flushLen = pending.size() - tail;
+        if (flushLen > 0) {
+            PostLog(window, DecodeOutput(pending.substr(0, flushLen)));
+            pending.erase(0, flushLen);
         }
     }
     if (!pending.empty()) PostLog(window, DecodeOutput(pending));
@@ -304,8 +371,7 @@ void RunBackend(HWND window, std::vector<std::wstring> arguments) {
     CloseHandle(process.hThread);
     CloseHandle(process.hProcess);
 
-    auto* result = new (std::nothrow) RunComplete{exitCode};
-    PostMessageW(window, WM_APP_DONE, 0, reinterpret_cast<LPARAM>(result));
+    PostDone(window, exitCode);
 }
 
 void SetActionButtonsEnabled(bool enabled) {
@@ -322,6 +388,7 @@ void StartJob(std::vector<std::wstring> arguments, const std::wstring& descripti
     if (g.busy) return;
     if (g.worker.joinable()) g.worker.join();
     g.busy = true;
+    g.stopRequested = false;
     SetActionButtonsEnabled(false);
     if (g.progress) SendMessageW(g.progress, PBM_SETMARQUEE, TRUE, 35);
     SetStatus(L"Running...");
@@ -456,19 +523,25 @@ void LayoutWindow() {
     if (g.controls[4][10]) MoveWindow(g.controls[4][10], margin + 275, formTop + rowH * 3 + 25, 310, 24, TRUE);
     if (g.controls[4][11]) MoveWindow(g.controls[4][11], editX, formTop + rowH * 3 + 56, 180, 32, TRUE);
 
-    // Unified optimizer: mixed standalone assets plus resources inside RPF archives.
-    posLabel(5, 0, formTop); posEdit(5, 1, formTop); posButton(5, 2, formTop);
-    posLabel(5, 3, formTop + rowH); posEdit(5, 4, formTop + rowH); posButton(5, 5, formTop + rowH);
-    posLabel(5, 6, formTop + rowH * 2); posEdit(5, 7, formTop + rowH * 2, editX, 100);
-    if (g.controls[5][8]) MoveWindow(g.controls[5][8], margin, formTop + rowH * 3 + 1, contentW, 25, TRUE);
-    if (g.controls[5][9]) MoveWindow(g.controls[5][9], margin, formTop + rowH * 3 + 29, contentW, 25, TRUE);
-    if (g.controls[5][10]) MoveWindow(g.controls[5][10], margin, formTop + rowH * 3 + 57, contentW, 25, TRUE);
-    if (g.controls[5][11]) MoveWindow(g.controls[5][11], editX, formTop + rowH * 3 + 91, 190, 32, TRUE);
+    // Unified optimizer: choose a source folder OR one/many individual assets.
+    const int unifiedDualEditW = std::max(170, contentW - labelW - dualButtonW * 2 - dualButtonGap - 10);
+    const int unifiedDualButtonX = editX + unifiedDualEditW + 8;
+    posLabel(5, 0, formTop); posEdit(5, 1, formTop, editX, unifiedDualEditW);
+    posButton(5, 2, formTop, unifiedDualButtonX, dualButtonW);
+    posButton(5, 3, formTop, unifiedDualButtonX + dualButtonW + dualButtonGap, dualButtonW);
+    posLabel(5, 4, formTop + rowH); posEdit(5, 5, formTop + rowH); posButton(5, 6, formTop + rowH);
+    posLabel(5, 7, formTop + rowH * 2); posEdit(5, 8, formTop + rowH * 2, editX, 100);
+    if (g.controls[5][9]) MoveWindow(g.controls[5][9], margin, formTop + rowH * 3 + 1, contentW, 25, TRUE);
+    if (g.controls[5][10]) MoveWindow(g.controls[5][10], margin, formTop + rowH * 3 + 29, contentW, 25, TRUE);
+    if (g.controls[5][11]) MoveWindow(g.controls[5][11], margin, formTop + rowH * 3 + 57, contentW, 25, TRUE);
+    if (g.controls[5][12]) MoveWindow(g.controls[5][12], margin, formTop + rowH * 3 + 85, contentW, 25, TRUE);
+    if (g.controls[5][13]) MoveWindow(g.controls[5][13], margin, formTop + rowH * 3 + 113, contentW, 25, TRUE);
+    if (g.controls[5][14]) MoveWindow(g.controls[5][14], editX, formTop + rowH * 3 + 146, 210, 32, TRUE);
 
     // Keep the log area inside the usable client height on shorter displays.
     // The form controls end at roughly y=367, so 380 is a safe lower bound.
-    const int minimumFormBottom = (g.page >= 4) ? 438 : 380;
-    const int maximumLogTitle = (g.page >= 4) ? 462 : 414;
+    const int minimumFormBottom = (g.page == 5) ? 490 : ((g.page >= 4) ? 438 : 380);
+    const int maximumLogTitle = (g.page == 5) ? 510 : ((g.page >= 4) ? 462 : 414);
     const int logTitleY = std::min(maximumLogTitle, std::max(minimumFormBottom, height - 210));
     const int logTop = logTitleY + 26;
     const int logBottom = std::max(logTop + 90, height - 48);
@@ -488,7 +561,7 @@ void SetPage(int page) {
         }
         if (g.nav[p]) {
             static const wchar_t* names[] = {L"HI Cleaner", L"Texture Optimizer", L"YTD Tools", L"RPF Tools", L"YDR Tools", L"All-in-One"};
-            const std::wstring caption = (p == g.page ? L"• " : L"") + std::wstring(names[p]);
+            const std::wstring caption = (p == g.page ? L"\u2022 " : L"") + std::wstring(names[p]);
             SetWindowTextW(g.nav[p], caption.c_str());
         }
     }
@@ -502,7 +575,7 @@ void SetPage(int page) {
         L"Inspect, export or optimize a standalone YTD file.",
         L"List archive entries or extract files from an RPF archive.",
         L"Choose embedded texture compression and/or High-to-Medium LOD replacement for one YDR.",
-        L"Select YTD, embedded YDR texture and High-to-Medium LOD operations in one batch."
+        L"Run YTD/YDR optimization, High-to-Medium LOD and HI cleanup in one batch."
     };
     SetWindowTextW(g.title, titles[g.page]);
     SetWindowTextW(g.subtitle, subtitles[g.page]);
@@ -582,11 +655,8 @@ std::vector<std::wstring> SplitInputSelection(const std::wstring& text) {
     while (start <= text.size()) {
         std::size_t end = text.find(L'|', start);
         if (end == std::wstring::npos) end = text.size();
-        std::size_t left = start;
-        std::size_t right = end;
-        while (left < right && (text[left] == L' ' || text[left] == L'\t')) ++left;
-        while (right > left && (text[right - 1] == L' ' || text[right - 1] == L'\t')) --right;
-        if (right > left) result.push_back(text.substr(left, right - left));
+        std::wstring item = TrimAndUnquote(text.substr(start, end - start));
+        if (!item.empty()) result.push_back(std::move(item));
         if (end == text.size()) break;
         start = end + 1;
     }
@@ -596,6 +666,63 @@ std::vector<std::wstring> SplitInputSelection(const std::wstring& text) {
 bool IsDirectoryPath(const std::wstring& path) {
     const DWORD attributes = GetFileAttributesW(path.c_str());
     return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+bool ValidateThreshold(HWND owner, const std::wstring& value) {
+    if (value.empty()) return true;
+    bool digitsOnly = true;
+    unsigned long parsed = 0;
+    for (wchar_t ch : value) {
+        if (ch < L'0' || ch > L'9') {
+            digitsOnly = false;
+            break;
+        }
+        parsed = parsed * 10 + static_cast<unsigned long>(ch - L'0');
+        if (parsed > 65535) break;
+    }
+    if (!digitsOnly || parsed < 1 || parsed > 65535) {
+        MessageBoxW(owner,
+            L"Texture threshold must be an integer from 1 to 65535 (or leave blank for 128).",
+            L"Invalid threshold", MB_ICONWARNING | MB_OK);
+        return false;
+    }
+    return true;
+}
+
+bool ValidateRpfSelections(HWND owner, const std::vector<std::wstring>& selections, bool folderMode) {
+    if (folderMode) return true;
+    for (const std::wstring& selected : selections) {
+        const DWORD attributes = GetFileAttributesW(selected.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES) {
+            MessageBoxW(owner, (L"Selected path does not exist:\r\n" + selected).c_str(),
+                L"Invalid input path", MB_ICONWARNING | MB_OK);
+            return false;
+        }
+        if (attributes & FILE_ATTRIBUTE_DIRECTORY) {
+            MessageBoxW(owner, (L"Multiple folders cannot be combined with files:\r\n" + selected).c_str(),
+                L"Invalid selected file", MB_ICONWARNING | MB_OK);
+            return false;
+        }
+        std::wstring extension = std::filesystem::path(selected).extension().wstring();
+        if (!extension.empty()) CharLowerBuffW(extension.data(), static_cast<DWORD>(extension.size()));
+        if (extension != L".rpf") {
+            MessageBoxW(owner, (L"Unsupported file type. Select only .rpf archives:\r\n" + selected).c_str(),
+                L"Unsupported file type", MB_ICONWARNING | MB_OK);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ValidateOutputDirectoryIfGiven(HWND owner, const std::wstring& output) {
+    if (output.empty()) return true;
+    const DWORD attributes = GetFileAttributesW(output.c_str());
+    if (attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        MessageBoxW(owner, (L"Output path exists and is a file, not a folder:\r\n" + output).c_str(),
+            L"Invalid output folder", MB_ICONWARNING | MB_OK);
+        return false;
+    }
+    return true;
 }
 
 std::wstring BrowseSaveFile(HWND owner, const wchar_t* filter, const wchar_t* title, const wchar_t* extension, bool overwritePrompt = true) {
@@ -637,7 +764,7 @@ void OnButton(int id) {
     if (id == ID_NAV_UNIFIED) return SetPage(5);
     if (id == ID_CLEAR_LOG) {
         SetWindowTextW(g.log, L"");
-        SetStatus(L"Ready");
+        if (!g.busy) SetStatus(L"Ready");
         return;
     }
     if (id == ID_STOP) {
@@ -648,6 +775,7 @@ void OnButton(int id) {
         if (choice != IDYES) return;
         std::lock_guard<std::mutex> lock(g.processMutex);
         if (g.childProcess) {
+            g.stopRequested = true;
             TerminateProcess(g.childProcess, ERROR_CANCELLED);
             SetStatus(L"Stopping...");
         }
@@ -660,6 +788,23 @@ void OnButton(int id) {
     if (id == ID_BATCH_OUTPUT_BROWSE) return BrowseIntoEdit(ID_BATCH_OUTPUT, true, false, nullptr, L"Select the output folder");
     if (id == ID_UNIFIED_INPUT_BROWSE) return BrowseIntoEdit(ID_UNIFIED_INPUT, true, false, nullptr, L"Select the source folder");
     if (id == ID_UNIFIED_OUTPUT_BROWSE) return BrowseIntoEdit(ID_UNIFIED_OUTPUT, true, false, nullptr, L"Select the output folder");
+    if (id == ID_UNIFIED_INPUT_FILES_BROWSE) {
+        static const wchar_t* unifiedAssetsFilter =
+            L"GTA V assets (*.rpf;*.ytd;*.ydr)\0*.rpf;*.ytd;*.ydr\0All files (*.*)\0*.*\0\0";
+        const auto selected = BrowseOpenFiles(g.window, unifiedAssetsFilter,
+            L"Select one or more RPF, YTD or YDR files");
+        if (!selected.empty()) {
+            const std::wstring joined = JoinInputFiles(selected);
+            if (joined.size() > 28000) {
+                MessageBoxW(g.window,
+                    L"The selected file list is too long for one Windows process command. Select fewer files per run.",
+                    L"Too many files selected", MB_ICONWARNING | MB_OK);
+                return;
+            }
+            SetWindowTextW(GetDlgItem(g.window, ID_UNIFIED_INPUT), joined.c_str());
+        }
+        return;
+    }
 
     static const wchar_t* ytdFilter = L"YTD files (*.ytd)\0*.ytd\0All files (*.*)\0*.*\0\0";
     static const wchar_t* ydrFilter = L"YDR files (*.ydr)\0*.ydr\0All files (*.*)\0*.*\0\0";
@@ -682,7 +827,7 @@ void OnButton(int id) {
     static const wchar_t* anyFileFilter = L"All files (*.*)\0*.*\0\0";
     if (id == ID_YTD_INPUT_BROWSE) return BrowseIntoEdit(ID_YTD_INPUT, false, false, ytdFilter, L"Select a YTD file");
     if (id == ID_YTD_EXPORT_BROWSE) return BrowseIntoEdit(ID_YTD_EXPORT_DIR, true, false, nullptr, L"Select an export folder");
-    if (id == ID_YTD_OPT_BROWSE) return BrowseIntoEdit(ID_YTD_OPT_OUTPUT, false, true, ytdFilter, L"Save the optimized YTD", L"ytd");
+    if (id == ID_YTD_OPT_BROWSE) return BrowseIntoEdit(ID_YTD_OPT_OUTPUT, false, true, ytdFilter, L"Save the optimized YTD", L"ytd", false);
     if (id == ID_YDR_INPUT_BROWSE) return BrowseIntoEdit(ID_YDR_INPUT, false, false, ydrFilter, L"Select a YDR file");
     if (id == ID_YDR_OPT_BROWSE) return BrowseIntoEdit(ID_YDR_OPT_OUTPUT, false, true, ydrFilter, L"Save the optimized YDR", L"ydr", false);
     if (id == ID_RPF_INPUT_BROWSE) return BrowseIntoEdit(ID_RPF_INPUT, false, false, rpfFilter, L"Select an RPF archive");
@@ -691,7 +836,7 @@ void OnButton(int id) {
 
     if (id == ID_HI_PREVIEW || id == ID_HI_RUN) {
         const std::wstring input = GetText(GetDlgItem(g.window, ID_HI_INPUT));
-        const std::wstring output = GetText(GetDlgItem(g.window, ID_HI_OUTPUT));
+        const std::wstring output = TrimAndUnquote(GetText(GetDlgItem(g.window, ID_HI_OUTPUT)));
         const auto selections = SplitInputSelection(input);
         if (selections.empty()) {
             MessageBoxW(g.window, L"Select an input folder or one or more RPF files first.", L"Missing input", MB_ICONWARNING | MB_OK);
@@ -699,6 +844,8 @@ void OnButton(int id) {
         }
 
         const bool folderMode = selections.size() == 1 && IsDirectoryPath(selections.front());
+        if (!ValidateRpfSelections(g.window, selections, folderMode)) return;
+        if (id == ID_HI_RUN && !ValidateOutputDirectoryIfGiven(g.window, output)) return;
         std::vector<std::wstring> args;
         if (folderMode) {
             args = {L"batch-clean-hi", selections.front(), output};
@@ -724,14 +871,17 @@ void OnButton(int id) {
 
     if (id == ID_BATCH_RUN) {
         const std::wstring input = GetText(GetDlgItem(g.window, ID_BATCH_INPUT));
-        const std::wstring output = GetText(GetDlgItem(g.window, ID_BATCH_OUTPUT));
-        const std::wstring threshold = GetText(GetDlgItem(g.window, ID_BATCH_THRESHOLD));
+        const std::wstring output = TrimAndUnquote(GetText(GetDlgItem(g.window, ID_BATCH_OUTPUT)));
+        const std::wstring threshold = TrimAndUnquote(GetText(GetDlgItem(g.window, ID_BATCH_THRESHOLD)));
         const auto selections = SplitInputSelection(input);
         if (selections.empty()) {
             MessageBoxW(g.window, L"Select an input folder or one or more RPF files first.", L"Missing input", MB_ICONWARNING | MB_OK);
             return;
         }
         const bool folderMode = selections.size() == 1 && IsDirectoryPath(selections.front());
+        if (!ValidateRpfSelections(g.window, selections, folderMode)) return;
+        if (!ValidateOutputDirectoryIfGiven(g.window, output)) return;
+        if (!ValidateThreshold(g.window, threshold)) return;
         std::vector<std::wstring> args;
         if (folderMode) {
             args = {L"batch-optimize", selections.front(), output, threshold.empty() ? L"128" : threshold};
@@ -751,30 +901,36 @@ void OnButton(int id) {
     }
 
     if (id == ID_YTD_INFO || id == ID_YTD_EXPORT || id == ID_YTD_OPTIMIZE) {
-        const std::wstring input = GetText(GetDlgItem(g.window, ID_YTD_INPUT));
+        const std::wstring input = TrimAndUnquote(GetText(GetDlgItem(g.window, ID_YTD_INPUT)));
         if (input.empty()) {
             MessageBoxW(g.window, L"Select an input YTD file first.", L"No input file", MB_ICONWARNING | MB_OK);
             return;
         }
         if (id == ID_YTD_INFO) StartJob({L"ytd-info", input}, L"Inspect YTD");
         if (id == ID_YTD_EXPORT) {
-            const std::wstring output = GetText(GetDlgItem(g.window, ID_YTD_EXPORT_DIR));
+            const std::wstring output = TrimAndUnquote(GetText(GetDlgItem(g.window, ID_YTD_EXPORT_DIR)));
             if (output.empty()) { MessageBoxW(g.window, L"Select an export folder.", L"Missing folder", MB_ICONWARNING | MB_OK); return; }
             StartJob({L"ytd-export", input, output}, L"Export YTD textures");
         }
         if (id == ID_YTD_OPTIMIZE) {
-            const std::wstring output = GetText(GetDlgItem(g.window, ID_YTD_OPT_OUTPUT));
-            const std::wstring threshold = GetText(GetDlgItem(g.window, ID_YTD_THRESHOLD));
+            const std::wstring output = TrimAndUnquote(GetText(GetDlgItem(g.window, ID_YTD_OPT_OUTPUT)));
+            const std::wstring threshold = TrimAndUnquote(GetText(GetDlgItem(g.window, ID_YTD_THRESHOLD)));
+            if (!ValidateThreshold(g.window, threshold)) return;
             if (output.empty()) { MessageBoxW(g.window, L"Select an output path for the optimized YTD.", L"Missing output path", MB_ICONWARNING | MB_OK); return; }
+            if (GetFileAttributesW(output.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                MessageBoxW(g.window, L"The output path already exists. Choose a new filename; the optimizer never overwrites existing files.",
+                    L"Output already exists", MB_ICONWARNING | MB_OK);
+                return;
+            }
             StartJob({L"ytd-optimize", input, output, threshold.empty() ? L"128" : threshold}, L"Optimize YTD");
         }
         return;
     }
 
     if (id == ID_YDR_OPTIMIZE) {
-        const std::wstring input = GetText(GetDlgItem(g.window, ID_YDR_INPUT));
-        const std::wstring output = GetText(GetDlgItem(g.window, ID_YDR_OPT_OUTPUT));
-        const std::wstring threshold = GetText(GetDlgItem(g.window, ID_YDR_THRESHOLD));
+        const std::wstring input = TrimAndUnquote(GetText(GetDlgItem(g.window, ID_YDR_INPUT)));
+        const std::wstring output = TrimAndUnquote(GetText(GetDlgItem(g.window, ID_YDR_OPT_OUTPUT)));
+        const std::wstring threshold = TrimAndUnquote(GetText(GetDlgItem(g.window, ID_YDR_THRESHOLD)));
         const bool optimizeTextures = SendMessageW(GetDlgItem(g.window, ID_YDR_TEXTURES), BM_GETCHECK, 0, 0) == BST_CHECKED;
         const bool replaceHigh = SendMessageW(GetDlgItem(g.window, ID_YDR_REPLACE_LOD), BM_GETCHECK, 0, 0) == BST_CHECKED;
         if (input.empty()) {
@@ -789,6 +945,7 @@ void OnButton(int id) {
             MessageBoxW(g.window, L"Select at least one YDR operation.", L"Nothing selected", MB_ICONWARNING | MB_OK);
             return;
         }
+        if (optimizeTextures && !ValidateThreshold(g.window, threshold)) return;
         if (GetFileAttributesW(output.c_str()) != INVALID_FILE_ATTRIBUTES) {
             MessageBoxW(g.window, L"The output path already exists. Choose a new filename; the optimizer never overwrites existing files.",
                 L"Output already exists", MB_ICONWARNING | MB_OK);
@@ -807,51 +964,90 @@ void OnButton(int id) {
 
     if (id == ID_UNIFIED_RUN) {
         const std::wstring input = GetText(GetDlgItem(g.window, ID_UNIFIED_INPUT));
-        const std::wstring output = GetText(GetDlgItem(g.window, ID_UNIFIED_OUTPUT));
-        const std::wstring threshold = GetText(GetDlgItem(g.window, ID_UNIFIED_THRESHOLD));
+        const std::wstring output = TrimAndUnquote(GetText(GetDlgItem(g.window, ID_UNIFIED_OUTPUT)));
+        const std::wstring threshold = TrimAndUnquote(GetText(GetDlgItem(g.window, ID_UNIFIED_THRESHOLD)));
         const bool optimizeYtd = SendMessageW(GetDlgItem(g.window, ID_UNIFIED_YTD), BM_GETCHECK, 0, 0) == BST_CHECKED;
         const bool optimizeYdrTextures = SendMessageW(GetDlgItem(g.window, ID_UNIFIED_YDR_TEXTURES), BM_GETCHECK, 0, 0) == BST_CHECKED;
         const bool replaceHigh = SendMessageW(GetDlgItem(g.window, ID_UNIFIED_REPLACE_LOD), BM_GETCHECK, 0, 0) == BST_CHECKED;
+        const bool cleanHi = SendMessageW(GetDlgItem(g.window, ID_UNIFIED_CLEAN_HI), BM_GETCHECK, 0, 0) == BST_CHECKED;
+        const bool skipHi = SendMessageW(GetDlgItem(g.window, ID_UNIFIED_SKIP_HI), BM_GETCHECK, 0, 0) == BST_CHECKED;
 
-        if (input.empty() || !IsDirectoryPath(input)) {
-            MessageBoxW(g.window, L"Select an existing source folder first.", L"Missing source folder", MB_ICONWARNING | MB_OK);
+        const auto selections = SplitInputSelection(input);
+        if (selections.empty()) {
+            MessageBoxW(g.window, L"Select a source folder or one or more RPF/YTD/YDR files.", L"Missing input", MB_ICONWARNING | MB_OK);
             return;
         }
-        if (output.empty()) {
-            MessageBoxW(g.window, L"Select an output folder. The source folder will never be modified.", L"Missing output folder", MB_ICONWARNING | MB_OK);
-            return;
+        const bool folderMode = selections.size() == 1 && IsDirectoryPath(selections.front());
+        if (!folderMode) {
+            for (const std::wstring& selected : selections) {
+                const DWORD attributes = GetFileAttributesW(selected.c_str());
+                if (attributes == INVALID_FILE_ATTRIBUTES) {
+                    MessageBoxW(g.window, (L"Selected path does not exist:\r\n" + selected).c_str(),
+                        L"Invalid input path", MB_ICONWARNING | MB_OK);
+                    return;
+                }
+                if (attributes & FILE_ATTRIBUTE_DIRECTORY) {
+                    MessageBoxW(g.window, (L"Multiple folders cannot be combined with files:\r\n" + selected).c_str(),
+                        L"Invalid selected file", MB_ICONWARNING | MB_OK);
+                    return;
+                }
+                std::wstring extension = std::filesystem::path(selected).extension().wstring();
+                if (!extension.empty()) CharLowerBuffW(extension.data(), static_cast<DWORD>(extension.size()));
+                if (extension != L".rpf" && extension != L".ytd" && extension != L".ydr") {
+                    MessageBoxW(g.window, (L"Unsupported file type. Select only .rpf, .ytd or .ydr files:\r\n" + selected).c_str(),
+                        L"Unsupported file type", MB_ICONWARNING | MB_OK);
+                    return;
+                }
+            }
         }
-        if (!optimizeYtd && !optimizeYdrTextures && !replaceHigh) {
+        if (!ValidateOutputDirectoryIfGiven(g.window, output)) return;
+        if (!optimizeYtd && !optimizeYdrTextures && !replaceHigh && !cleanHi) {
             MessageBoxW(g.window, L"Select at least one operation using the checkboxes.", L"Nothing selected", MB_ICONWARNING | MB_OK);
             return;
         }
+        if ((optimizeYtd || optimizeYdrTextures) && !ValidateThreshold(g.window, threshold)) return;
 
-        std::vector<std::wstring> args = {L"unified-optimize", input, output, threshold.empty() ? L"128" : threshold};
+        std::vector<std::wstring> args;
+        if (folderMode) {
+            args = {L"unified-optimize", selections.front(), output, threshold.empty() ? L"128" : threshold};
+        } else {
+            args = {L"unified-optimize-files", output, threshold.empty() ? L"128" : threshold};
+        }
         if (optimizeYtd) args.push_back(L"--ytd");
         if (optimizeYdrTextures) args.push_back(L"--ydr-textures");
         if (replaceHigh) args.push_back(L"--replace-high-with-medium");
+        if (cleanHi) args.push_back(L"--clean-hi");
+        if (skipHi) args.push_back(L"--skip-hi-ytd");
+        if (!folderMode) args.insert(args.end(), selections.begin(), selections.end());
 
+        const std::wstring sourceDescription = folderMode
+            ? selections.front() : std::to_wstring(selections.size()) + L" selected file(s)";
+        const std::wstring outputDescription = output.empty()
+            ? L"Beside source files (automatic numbered names such as file_2.ext)"
+            : output;
         const std::wstring message =
-            L"Run the selected operations recursively on this source folder?\r\n\r\nInput: " + input +
-            L"\r\nOutput: " + output +
-            L"\r\n\r\nThe output keeps the source folder structure. Existing output files are not overwritten; numbered names are used when needed.";
+            L"Run the selected operations on the chosen input?\r\n\r\nInput: " + sourceDescription +
+            L"\r\nOutput: " + outputDescription +
+            L"\r\nHI Cleaner: " + std::wstring(cleanHi ? L"enabled" : L"disabled") +
+            L"\r\nProtect +hi YTD from texture optimization: " + std::wstring((skipHi || cleanHi) ? L"enabled" : L"disabled") +
+            L"\r\n\r\nSource files will not be modified. Existing output files are not overwritten; numbered names are used when needed.";
         if (MessageBoxW(g.window, message.c_str(), L"Confirm Unified Optimization", MB_ICONWARNING | MB_YESNO) != IDYES) return;
         StartJob(std::move(args), L"All-in-One optimization");
         return;
     }
 
     if (id == ID_RPF_LIST || id == ID_RPF_EXTRACT || id == ID_RPF_EXTRACT_ALL) {
-        const std::wstring input = GetText(GetDlgItem(g.window, ID_RPF_INPUT));
+        const std::wstring input = TrimAndUnquote(GetText(GetDlgItem(g.window, ID_RPF_INPUT)));
         if (input.empty()) { MessageBoxW(g.window, L"Select an RPF archive.", L"No archive selected", MB_ICONWARNING | MB_OK); return; }
         if (id == ID_RPF_LIST) {
             StartJob({L"list", input}, L"List RPF contents");
         } else if (id == ID_RPF_EXTRACT) {
-            const std::wstring entry = GetText(GetDlgItem(g.window, ID_RPF_ENTRY));
-            const std::wstring output = GetText(GetDlgItem(g.window, ID_RPF_OUTPUT));
+            const std::wstring entry = TrimAndUnquote(GetText(GetDlgItem(g.window, ID_RPF_ENTRY)));
+            const std::wstring output = TrimAndUnquote(GetText(GetDlgItem(g.window, ID_RPF_OUTPUT)));
             if (entry.empty() || output.empty()) { MessageBoxW(g.window, L"Enter an entry path and an output file path.", L"Missing information", MB_ICONWARNING | MB_OK); return; }
             StartJob({L"extract", input, entry, output}, L"Extract RPF entry");
         } else {
-            const std::wstring output = GetText(GetDlgItem(g.window, ID_RPF_EXTRACT_DIR));
+            const std::wstring output = TrimAndUnquote(GetText(GetDlgItem(g.window, ID_RPF_EXTRACT_DIR)));
             if (output.empty()) { MessageBoxW(g.window, L"Select an extraction folder.", L"Missing folder", MB_ICONWARNING | MB_OK); return; }
             const DWORD attributes = GetFileAttributesW(output.c_str());
             if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY)) {
@@ -921,12 +1117,15 @@ void CreateUi(HWND window) {
     AddButton(4, ID_YDR_OPTIMIZE, L"Run selected YDR operations");
 
     // Unified batch optimizer
-    AddLabel(5, L"Source folder (scan recursively)"); AddEdit(5, ID_UNIFIED_INPUT); AddButton(5, ID_UNIFIED_INPUT_BROWSE, L"Browse...");
-    AddLabel(5, L"Output folder (separate from source)"); AddEdit(5, ID_UNIFIED_OUTPUT); AddButton(5, ID_UNIFIED_OUTPUT_BROWSE, L"Browse...");
+    AddLabel(5, L"Source folder or individual files"); AddEdit(5, ID_UNIFIED_INPUT);
+    AddButton(5, ID_UNIFIED_INPUT_BROWSE, L"Folder..."); AddButton(5, ID_UNIFIED_INPUT_FILES_BROWSE, L"Files...");
+    AddLabel(5, L"Output folder (blank = beside source)"); AddEdit(5, ID_UNIFIED_OUTPUT); AddButton(5, ID_UNIFIED_OUTPUT_BROWSE, L"Browse...");
     AddLabel(5, L"Downsample trigger threshold"); AddEdit(5, ID_UNIFIED_THRESHOLD, L"128");
     AddCheckBox(5, ID_UNIFIED_YTD, L"Optimize YTD textures (standalone files and RPF archives)", true);
     AddCheckBox(5, ID_UNIFIED_YDR_TEXTURES, L"Optimize textures embedded in YDR models", true);
     AddCheckBox(5, ID_UNIFIED_REPLACE_LOD, L"Replace High LOD geometry with Medium; keep other LODs and distances", false);
+    AddCheckBox(5, ID_UNIFIED_CLEAN_HI, L"HI Cleaner: remove +hi.ytd, +hidr.ytd and +hifr.ytd", false);
+    AddCheckBox(5, ID_UNIFIED_SKIP_HI, L"Do not optimize +hi YTD files (recommended)", true);
     AddButton(5, ID_UNIFIED_RUN, L"Run selected operations");
 
     g.logTitle = CreateControl(L"STATIC", L"Output", SS_LEFT, 0, window, g.font);
@@ -956,7 +1155,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         auto* info = reinterpret_cast<MINMAXINFO*>(lParam);
         info->ptMinTrackSize.x = 900;
         // Leave room for the taskbar on common 768px-tall displays.
-        info->ptMinTrackSize.y = 620;
+        info->ptMinTrackSize.y = 680;
         return 0;
     }
     case WM_COMMAND:
@@ -981,6 +1180,12 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         if (exitCode == 0) {
             SetStatus(L"Completed");
             AppendLog(L"\r\n[GUI] Completed successfully (exit code 0).\r\n");
+        } else if (exitCode == 2) {
+            SetStatus(L"Completed with warnings");
+            AppendLog(L"\r\n[GUI] Partial success: output was created, but some resources or files failed. Review the final report above (exit code 2).\r\n");
+        } else if (g.stopRequested && exitCode == ERROR_CANCELLED) {
+            SetStatus(L"Stopped");
+            AppendLog(L"\r\n[GUI] Operation stopped by user.\r\n");
         } else {
             SetStatus(L"Failed");
             AppendLog(L"\r\n[GUI] Process finished with exit code: " + std::to_wstring(exitCode) + L"\r\n");
@@ -995,7 +1200,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             if (choice != IDYES) return 0;
             {
                 std::lock_guard<std::mutex> lock(g.processMutex);
-                if (g.childProcess) TerminateProcess(g.childProcess, ERROR_CANCELLED);
+                if (g.childProcess) { g.stopRequested = true; TerminateProcess(g.childProcess, ERROR_CANCELLED); }
             }
             if (g.worker.joinable()) g.worker.join();
         }
@@ -1049,7 +1254,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int showCommand) {
     const int workWidth = workArea.right - workArea.left;
     const int workHeight = workArea.bottom - workArea.top;
     const int windowWidth = std::max(900, std::min(1020, workWidth - 32));
-    const int windowHeight = std::max(620, std::min(790, workHeight - 24));
+    const int windowHeight = std::max(680, std::min(790, workHeight - 24));
     const int windowX = workArea.left + ((workArea.right - workArea.left) - windowWidth) / 2;
     const int windowY = workArea.top + ((workArea.bottom - workArea.top) - windowHeight) / 2;
 
@@ -1068,8 +1273,19 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int showCommand) {
 
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
-        TranslateMessage(&message);
-        DispatchMessageW(&message);
+        if (message.message == WM_KEYDOWN && message.wParam == 'A' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+            HWND focus = GetFocus();
+            wchar_t className[16]{};
+            if (focus && GetClassNameW(focus, className, static_cast<int>(std::size(className))) > 0 &&
+                lstrcmpiW(className, L"EDIT") == 0) {
+                SendMessageW(focus, EM_SETSEL, 0, -1);
+                continue;
+            }
+        }
+        if (!IsDialogMessageW(window, &message)) {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
     }
     const int exitCode = static_cast<int>(message.wParam);
     OleUninitialize();
