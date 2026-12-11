@@ -56,10 +56,13 @@ struct YdrProcessResult {
     OptimizeStats texture_stats;
     bool has_embedded_dictionary = false;
     bool high_lod_replaced = false;
+    bool high_lod_skipped_no_high = false;
+    bool high_lod_skipped_no_medium = false;
 
     bool changed() const {
         return high_lod_replaced ||
-            (texture_stats.resized > 0 && texture_stats.bytes_after < texture_stats.bytes_before);
+            (texture_stats.resized > 0 &&
+             texture_stats.bytes_after < texture_stats.bytes_before);
     }
 };
 
@@ -893,36 +896,54 @@ YdrProcessResult apply_ydr_operations(
     if (optimize_embedded_textures) {
         if (drawable.shader_group && drawable.shader_group->textures) {
             result.has_embedded_dictionary = true;
+
             if (verbose) {
                 std::printf("[YDR] Embedded textures: %zu\n",
                     drawable.shader_group->textures->textures.size());
             }
+
             result.texture_stats = optimize_texture_dictionary(
                 *drawable.shader_group->textures, threshold, verbose);
         } else if (verbose) {
-            std::printf("[YDR] No embedded texture dictionary; texture step skipped.\n");
+            std::printf(
+                "[YDR] No embedded texture dictionary; texture step skipped.\n");
         }
     }
 
     if (replace_high_with_medium) {
         auto& high_models = drawable.models(Lod::High);
         const auto& medium_models = drawable.models(Lod::Medium);
+
         if (high_models.empty()) {
-            if (verbose) std::printf("[LOD] High LOD is empty; nothing to replace.\n");
+            result.high_lod_skipped_no_high = true;
+
+            if (verbose) {
+                std::printf(
+                    "[LOD SKIP] High LOD is empty; nothing to replace.\n");
+            }
         } else if (medium_models.empty()) {
-            throw Error("Cannot replace High LOD: this drawable has no Medium LOD models");
+            result.high_lod_skipped_no_medium = true;
+
+            if (verbose) {
+                std::printf(
+                    "[LOD SKIP] High LOD was kept: no Medium LOD models.\n");
+            }
         } else {
             const std::size_t previous_high_count = high_models.size();
             const std::size_t medium_count = medium_models.size();
+
             high_models = medium_models;
-            // RageKit recomputes geometry/model/drawable bounds and render masks,
-            // while leaving lod_distance unchanged.
             drawable.compute_bounds();
+
             result.high_lod_replaced = true;
+
             if (verbose) {
-                std::printf("[LOD] High replaced with Medium: %zu -> %zu model(s).\n",
+                std::printf(
+                    "[LOD] High replaced with Medium: %zu -> %zu model(s).\n",
                     previous_high_count, medium_count);
-                std::printf("[LOD] Medium, Low and VeryLow geometry retained; LOD distances unchanged.\n");
+                std::printf(
+                    "[LOD] Medium, Low and VeryLow geometry retained; "
+                    "LOD distances unchanged.\n");
             }
         }
     }
@@ -1128,6 +1149,8 @@ void replace_ytd_in_rpf(
 
 
 struct BatchStats {
+    std::uint64_t ydr_lods_skipped_no_high = 0;
+    std::uint64_t ydr_lods_skipped_no_medium = 0;
     std::uint64_t archives_found = 0;
     std::uint64_t archives_written = 0;
     std::uint64_t archives_no_matching_resources = 0;
