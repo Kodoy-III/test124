@@ -112,6 +112,7 @@ struct AppState {
     HFONT fontBold = nullptr;
     HFONT fontSmall = nullptr;
     bool busy = false;
+    bool stopRequested = false;
     std::thread worker;
     std::mutex processMutex;
     HANDLE childProcess = nullptr;
@@ -350,13 +351,11 @@ void RunBackend(HWND window, std::vector<std::wstring> arguments) {
     DWORD bytesRead = 0;
     while (ReadFile(readPipe, buffer, sizeof(buffer), &bytesRead, nullptr) && bytesRead > 0) {
         pending.append(buffer, buffer + bytesRead);
-        if (pending.size() >= 2048) {
-            const std::size_t tail = IncompleteUtf8TailLength(pending);
-            const std::size_t flushLen = pending.size() - tail;
-            if (flushLen > 0) {
-                PostLog(window, DecodeOutput(pending.substr(0, flushLen)));
-                pending.erase(0, flushLen);
-            }
+        const std::size_t tail = IncompleteUtf8TailLength(pending);
+        const std::size_t flushLen = pending.size() - tail;
+        if (flushLen > 0) {
+            PostLog(window, DecodeOutput(pending.substr(0, flushLen)));
+            pending.erase(0, flushLen);
         }
     }
     if (!pending.empty()) PostLog(window, DecodeOutput(pending));
@@ -389,6 +388,7 @@ void StartJob(std::vector<std::wstring> arguments, const std::wstring& descripti
     if (g.busy) return;
     if (g.worker.joinable()) g.worker.join();
     g.busy = true;
+    g.stopRequested = false;
     SetActionButtonsEnabled(false);
     if (g.progress) SendMessageW(g.progress, PBM_SETMARQUEE, TRUE, 35);
     SetStatus(L"Running...");
@@ -561,7 +561,7 @@ void SetPage(int page) {
         }
         if (g.nav[p]) {
             static const wchar_t* names[] = {L"HI Cleaner", L"Texture Optimizer", L"YTD Tools", L"RPF Tools", L"YDR Tools", L"All-in-One"};
-            const std::wstring caption = (p == g.page ? L"• " : L"") + std::wstring(names[p]);
+            const std::wstring caption = (p == g.page ? L"\u2022 " : L"") + std::wstring(names[p]);
             SetWindowTextW(g.nav[p], caption.c_str());
         }
     }
@@ -668,6 +668,63 @@ bool IsDirectoryPath(const std::wstring& path) {
     return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
 }
 
+bool ValidateThreshold(HWND owner, const std::wstring& value) {
+    if (value.empty()) return true;
+    bool digitsOnly = true;
+    unsigned long parsed = 0;
+    for (wchar_t ch : value) {
+        if (ch < L'0' || ch > L'9') {
+            digitsOnly = false;
+            break;
+        }
+        parsed = parsed * 10 + static_cast<unsigned long>(ch - L'0');
+        if (parsed > 65535) break;
+    }
+    if (!digitsOnly || parsed < 1 || parsed > 65535) {
+        MessageBoxW(owner,
+            L"Texture threshold must be an integer from 1 to 65535 (or leave blank for 128).",
+            L"Invalid threshold", MB_ICONWARNING | MB_OK);
+        return false;
+    }
+    return true;
+}
+
+bool ValidateRpfSelections(HWND owner, const std::vector<std::wstring>& selections, bool folderMode) {
+    if (folderMode) return true;
+    for (const std::wstring& selected : selections) {
+        const DWORD attributes = GetFileAttributesW(selected.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES) {
+            MessageBoxW(owner, (L"Selected path does not exist:\r\n" + selected).c_str(),
+                L"Invalid input path", MB_ICONWARNING | MB_OK);
+            return false;
+        }
+        if (attributes & FILE_ATTRIBUTE_DIRECTORY) {
+            MessageBoxW(owner, (L"Multiple folders cannot be combined with files:\r\n" + selected).c_str(),
+                L"Invalid selected file", MB_ICONWARNING | MB_OK);
+            return false;
+        }
+        std::wstring extension = std::filesystem::path(selected).extension().wstring();
+        if (!extension.empty()) CharLowerBuffW(extension.data(), static_cast<DWORD>(extension.size()));
+        if (extension != L".rpf") {
+            MessageBoxW(owner, (L"Unsupported file type. Select only .rpf archives:\r\n" + selected).c_str(),
+                L"Unsupported file type", MB_ICONWARNING | MB_OK);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ValidateOutputDirectoryIfGiven(HWND owner, const std::wstring& output) {
+    if (output.empty()) return true;
+    const DWORD attributes = GetFileAttributesW(output.c_str());
+    if (attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        MessageBoxW(owner, (L"Output path exists and is a file, not a folder:\r\n" + output).c_str(),
+            L"Invalid output folder", MB_ICONWARNING | MB_OK);
+        return false;
+    }
+    return true;
+}
+
 std::wstring BrowseSaveFile(HWND owner, const wchar_t* filter, const wchar_t* title, const wchar_t* extension, bool overwritePrompt = true) {
     wchar_t path[32768]{};
     OPENFILENAMEW ofn{};
@@ -707,7 +764,7 @@ void OnButton(int id) {
     if (id == ID_NAV_UNIFIED) return SetPage(5);
     if (id == ID_CLEAR_LOG) {
         SetWindowTextW(g.log, L"");
-        SetStatus(L"Ready");
+        if (!g.busy) SetStatus(L"Ready");
         return;
     }
     if (id == ID_STOP) {
@@ -718,6 +775,7 @@ void OnButton(int id) {
         if (choice != IDYES) return;
         std::lock_guard<std::mutex> lock(g.processMutex);
         if (g.childProcess) {
+            g.stopRequested = true;
             TerminateProcess(g.childProcess, ERROR_CANCELLED);
             SetStatus(L"Stopping...");
         }
@@ -786,6 +844,8 @@ void OnButton(int id) {
         }
 
         const bool folderMode = selections.size() == 1 && IsDirectoryPath(selections.front());
+        if (!ValidateRpfSelections(g.window, selections, folderMode)) return;
+        if (id == ID_HI_RUN && !ValidateOutputDirectoryIfGiven(g.window, output)) return;
         std::vector<std::wstring> args;
         if (folderMode) {
             args = {L"batch-clean-hi", selections.front(), output};
@@ -819,6 +879,9 @@ void OnButton(int id) {
             return;
         }
         const bool folderMode = selections.size() == 1 && IsDirectoryPath(selections.front());
+        if (!ValidateRpfSelections(g.window, selections, folderMode)) return;
+        if (!ValidateOutputDirectoryIfGiven(g.window, output)) return;
+        if (!ValidateThreshold(g.window, threshold)) return;
         std::vector<std::wstring> args;
         if (folderMode) {
             args = {L"batch-optimize", selections.front(), output, threshold.empty() ? L"128" : threshold};
@@ -852,6 +915,7 @@ void OnButton(int id) {
         if (id == ID_YTD_OPTIMIZE) {
             const std::wstring output = TrimAndUnquote(GetText(GetDlgItem(g.window, ID_YTD_OPT_OUTPUT)));
             const std::wstring threshold = TrimAndUnquote(GetText(GetDlgItem(g.window, ID_YTD_THRESHOLD)));
+            if (!ValidateThreshold(g.window, threshold)) return;
             if (output.empty()) { MessageBoxW(g.window, L"Select an output path for the optimized YTD.", L"Missing output path", MB_ICONWARNING | MB_OK); return; }
             if (GetFileAttributesW(output.c_str()) != INVALID_FILE_ATTRIBUTES) {
                 MessageBoxW(g.window, L"The output path already exists. Choose a new filename; the optimizer never overwrites existing files.",
@@ -881,6 +945,7 @@ void OnButton(int id) {
             MessageBoxW(g.window, L"Select at least one YDR operation.", L"Nothing selected", MB_ICONWARNING | MB_OK);
             return;
         }
+        if (optimizeTextures && !ValidateThreshold(g.window, threshold)) return;
         if (GetFileAttributesW(output.c_str()) != INVALID_FILE_ATTRIBUTES) {
             MessageBoxW(g.window, L"The output path already exists. Choose a new filename; the optimizer never overwrites existing files.",
                 L"Output already exists", MB_ICONWARNING | MB_OK);
@@ -935,10 +1000,12 @@ void OnButton(int id) {
                 }
             }
         }
+        if (!ValidateOutputDirectoryIfGiven(g.window, output)) return;
         if (!optimizeYtd && !optimizeYdrTextures && !replaceHigh && !cleanHi) {
             MessageBoxW(g.window, L"Select at least one operation using the checkboxes.", L"Nothing selected", MB_ICONWARNING | MB_OK);
             return;
         }
+        if ((optimizeYtd || optimizeYdrTextures) && !ValidateThreshold(g.window, threshold)) return;
 
         std::vector<std::wstring> args;
         if (folderMode) {
@@ -1116,6 +1183,9 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         } else if (exitCode == 2) {
             SetStatus(L"Completed with warnings");
             AppendLog(L"\r\n[GUI] Partial success: output was created, but some resources or files failed. Review the final report above (exit code 2).\r\n");
+        } else if (g.stopRequested && exitCode == ERROR_CANCELLED) {
+            SetStatus(L"Stopped");
+            AppendLog(L"\r\n[GUI] Operation stopped by user.\r\n");
         } else {
             SetStatus(L"Failed");
             AppendLog(L"\r\n[GUI] Process finished with exit code: " + std::to_wstring(exitCode) + L"\r\n");
@@ -1130,7 +1200,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             if (choice != IDYES) return 0;
             {
                 std::lock_guard<std::mutex> lock(g.processMutex);
-                if (g.childProcess) TerminateProcess(g.childProcess, ERROR_CANCELLED);
+                if (g.childProcess) { g.stopRequested = true; TerminateProcess(g.childProcess, ERROR_CANCELLED); }
             }
             if (g.worker.joinable()) g.worker.join();
         }
@@ -1203,6 +1273,15 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int showCommand) {
 
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+        if (message.message == WM_KEYDOWN && message.wParam == 'A' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+            HWND focus = GetFocus();
+            wchar_t className[16]{};
+            if (focus && GetClassNameW(focus, className, static_cast<int>(std::size(className))) > 0 &&
+                lstrcmpiW(className, L"EDIT") == 0) {
+                SendMessageW(focus, EM_SETSEL, 0, -1);
+                continue;
+            }
+        }
         if (!IsDialogMessageW(window, &message)) {
             TranslateMessage(&message);
             DispatchMessageW(&message);

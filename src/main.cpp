@@ -1819,6 +1819,9 @@ int batch_optimize_directory(
     }
 
     if (!output_directory.empty()) {
+        if (fs::exists(output_directory) && !fs::is_directory(output_directory)) {
+            throw Error("Output path exists but is not a directory: " + output_directory.string());
+        }
         const bool same_directory = paths_are_equal(input_directory, output_directory);
         if (!same_directory &&
             (path_is_same_or_inside(output_directory, input_directory) ||
@@ -1906,6 +1909,9 @@ int batch_optimize_files(
 {
     if (input_files.empty()) {
         throw Error("No input RPF files were provided");
+    }
+    if (!output_directory.empty() && fs::exists(output_directory) && !fs::is_directory(output_directory)) {
+        throw Error("Output path exists but is not a directory: " + output_directory.string());
     }
 
     std::printf("================ SELECTED-FILE OPTIMIZER ================\n");
@@ -2027,6 +2033,9 @@ int unified_optimize_directory(
         throw Error("Input path is not an existing directory: " + input_directory.string());
     }
     if (!output_directory.empty()) {
+        if (fs::exists(output_directory) && !fs::is_directory(output_directory)) {
+            throw Error("Output path exists but is not a directory: " + output_directory.string());
+        }
         const bool same_directory = paths_are_equal(input_directory, output_directory);
         if (!same_directory &&
             (path_is_same_or_inside(output_directory, input_directory) ||
@@ -2840,6 +2849,9 @@ int batch_clean_hi_directory(
         throw Error("Input path is not an existing directory: " + input_directory.string());
     }
     if (!dry_run && !output_directory.empty()) {
+        if (fs::exists(output_directory) && !fs::is_directory(output_directory)) {
+            throw Error("Output path exists but is not a directory: " + output_directory.string());
+        }
         const bool same_directory = paths_are_equal(input_directory, output_directory);
         if (!same_directory &&
             (path_is_same_or_inside(output_directory, input_directory) ||
@@ -2926,6 +2938,9 @@ int batch_clean_hi_files(
     if (input_files.empty()) {
         throw Error("No input RPF files were provided");
     }
+    if (!dry_run && !output_directory.empty() && fs::exists(output_directory) && !fs::is_directory(output_directory)) {
+        throw Error("Output path exists but is not a directory: " + output_directory.string());
+    }
 
     std::printf("================ SELECTED-FILE HI CLEANER ================\n");
     if (dry_run) {
@@ -2992,6 +3007,8 @@ int batch_clean_hi_files(
 }
 
 int main(int argc, char* argv[]) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    std::setvbuf(stderr, nullptr, _IONBF, 0);
     std::printf("=============================\n");
     std::printf("       GTA5 OPTIMIZER\n");
     std::printf("=============================\n\n");
@@ -3198,7 +3215,7 @@ int main(int argc, char* argv[]) {
             }
             unsigned threshold = 128u;
             int first_option = 4;
-            if (first_option < argc && argv[first_option][0] != '-') {
+            if (first_option < argc && is_ascii_digits(argv[first_option])) {
                 threshold = parse_threshold(argv[first_option]);
                 ++first_option;
             }
@@ -3245,7 +3262,7 @@ int main(int argc, char* argv[]) {
             }
             unsigned threshold = 128u;
             int first_option = 4;
-            if (first_option < argc && argv[first_option][0] != '-') {
+            if (first_option < argc && is_ascii_digits(argv[first_option])) {
                 threshold = parse_threshold(argv[first_option]);
                 ++first_option;
             }
